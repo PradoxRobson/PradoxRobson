@@ -416,8 +416,30 @@ class DWISynthesisModel:
         Mathematical simulation of DWI synthesis when no trained model is available.
         Uses the Stejskal-Tanner equation: S(b) = S(0) * exp(-b * ADC)
         """
+        from PIL import Image
+        
+        # Ensure 2D arrays
+        if t1_array.ndim == 3:
+            t1_array = t1_array[:, :, 0]
+        if t2_array.ndim == 3:
+            t2_array = t2_array[:, :, 0]
+        
+        # Resize if dimensions don't match
+        if t1_array.shape != t2_array.shape:
+            target_h = max(t1_array.shape[0], t2_array.shape[0])
+            target_w = max(t1_array.shape[1], t2_array.shape[1])
+            
+            if t1_array.shape != (target_h, target_w):
+                t1_img = Image.fromarray(t1_array)
+                t1_array = np.array(t1_img.resize((target_w, target_h), Image.Resampling.BILINEAR))
+            
+            if t2_array.shape != (target_h, target_w):
+                t2_img = Image.fromarray(t2_array)
+                t2_array = np.array(t2_img.resize((target_w, target_h), Image.Resampling.BILINEAR))
+        
         # Normalize inputs
         t1_norm = t1_array.astype(np.float32) / 255.0
+        t2_norm = t2_array.astype(np.float32) / 255.0
         t2_norm = t2_array.astype(np.float32) / 255.0
         
         # Simulate ADC map from T1/T2

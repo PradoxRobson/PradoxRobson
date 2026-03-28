@@ -717,7 +717,41 @@ async def process_synthesis(job_id: str, b_values: List[int], model_id: str = "c
             t2_img = Image.open(t2_path).convert('L')
             t2_volume = np.array(t2_img)[np.newaxis, :, :]
         
-        num_slices = t1_volume.shape[0]
+        # Ensure same number of slices (use minimum)
+        min_slices = min(t1_volume.shape[0], t2_volume.shape[0])
+        t1_volume = t1_volume[:min_slices]
+        t2_volume = t2_volume[:min_slices]
+        
+        # Ensure same spatial dimensions (resize to match)
+        t1_h, t1_w = t1_volume.shape[1], t1_volume.shape[2]
+        t2_h, t2_w = t2_volume.shape[1], t2_volume.shape[2]
+        
+        if (t1_h, t1_w) != (t2_h, t2_w):
+            # Resize to the larger dimension
+            target_h = max(t1_h, t2_h)
+            target_w = max(t1_w, t2_w)
+            
+            logger.info(f"Resizing volumes: T1={t1_h}x{t1_w}, T2={t2_h}x{t2_w} -> {target_h}x{target_w}")
+            
+            # Resize T1 if needed
+            if (t1_h, t1_w) != (target_h, target_w):
+                t1_resized = np.zeros((min_slices, target_h, target_w), dtype=t1_volume.dtype)
+                for i in range(min_slices):
+                    img = Image.fromarray(t1_volume[i])
+                    img_resized = img.resize((target_w, target_h), Image.Resampling.BILINEAR)
+                    t1_resized[i] = np.array(img_resized)
+                t1_volume = t1_resized
+            
+            # Resize T2 if needed
+            if (t2_h, t2_w) != (target_h, target_w):
+                t2_resized = np.zeros((min_slices, target_h, target_w), dtype=t2_volume.dtype)
+                for i in range(min_slices):
+                    img = Image.fromarray(t2_volume[i])
+                    img_resized = img.resize((target_w, target_h), Image.Resampling.BILINEAR)
+                    t2_resized[i] = np.array(img_resized)
+                t2_volume = t2_resized
+        
+        num_slices = min_slices
         
         # Get GAN model
         gan_model = get_gan_model(model_id)
