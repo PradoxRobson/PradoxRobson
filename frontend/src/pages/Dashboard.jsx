@@ -483,7 +483,15 @@ export default function Dashboard() {
               <div className="space-y-6">
                 {/* Upload Section */}
                 <section>
-                  <h3 className="tech-label mb-3">ENTRADA</h3>
+                  <h3 className="tech-label mb-3">ENTRADA (SÉRIE DICOM)</h3>
+                  
+                  {/* Instructions */}
+                  <div className="mb-3 p-3 border border-[#262626] bg-[#111111]">
+                    <p className="text-[10px] font-mono text-gray-400">
+                      <span className="text-[#F5D000]">Formato:</span> ZIP contendo série DICOM<br/>
+                      <span className="text-[#00E5FF]">Exemplo:</span> T1.zip com múltiplos arquivos .dcm
+                    </p>
+                  </div>
                   
                   {/* T1 Upload */}
                   <div 
@@ -497,7 +505,7 @@ export default function Dashboard() {
                       id="t1-input"
                       type="file" 
                       className="hidden" 
-                      accept=".dcm,.dicom,.zip,.nii,.nii.gz,.png,.jpg,.jpeg"
+                      accept=".zip,.dcm,.dicom"
                       onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't1')}
                     />
                     {t1Preview ? (
@@ -543,7 +551,7 @@ export default function Dashboard() {
                       id="t2-input"
                       type="file" 
                       className="hidden" 
-                      accept=".dcm,.dicom,.zip,.nii,.nii.gz,.png,.jpg,.jpeg"
+                      accept=".zip,.dcm,.dicom"
                       onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't2')}
                     />
                     {t2Preview ? (

@@ -268,32 +268,49 @@ def is_dicom_file(filename: str) -> bool:
 def read_dicom_series(folder_path: Path) -> tuple:
     """
     Read a DICOM series (multiple slices) and return as 3D volume.
+    Handles nested directories and various DICOM file patterns.
     
     Returns:
         tuple: (volume_array, metadata, slice_positions)
     """
     dicom_files = []
     
-    # Find all DICOM files in folder
-    for f in folder_path.iterdir():
-        if f.is_file():
-            try:
-                ds = pydicom.dcmread(str(f), stop_before_pixels=True)
-                if hasattr(ds, 'pixel_array') or hasattr(ds, 'PixelData'):
-                    slice_pos = float(getattr(ds, 'SliceLocation', getattr(ds, 'InstanceNumber', 0)))
-                    dicom_files.append((f, slice_pos, ds))
-            except Exception:
-                # Try reading anyway
-                try:
-                    ds = pydicom.dcmread(str(f))
-                    if hasattr(ds, 'pixel_array'):
-                        slice_pos = float(getattr(ds, 'SliceLocation', getattr(ds, 'InstanceNumber', 0)))
-                        dicom_files.append((f, slice_pos, ds))
-                except Exception:
+    # Recursively find all DICOM files in folder (handles nested directories from ZIP)
+    def find_dicom_files(path: Path):
+        for item in path.iterdir():
+            if item.is_dir():
+                find_dicom_files(item)
+            elif item.is_file():
+                # Skip non-DICOM files
+                lower_name = item.name.lower()
+                if lower_name.startswith('.') or lower_name.endswith(('.txt', '.xml', '.json', '.md')):
                     continue
+                
+                try:
+                    ds = pydicom.dcmread(str(item), stop_before_pixels=True, force=True)
+                    # Check if it has pixel data
+                    if hasattr(ds, 'PixelData') or hasattr(ds, 'pixel_array'):
+                        slice_pos = float(getattr(ds, 'SliceLocation', 
+                                          getattr(ds, 'InstanceNumber', 
+                                          getattr(ds, 'ImagePositionPatient', [0, 0, 0])[2] if hasattr(ds, 'ImagePositionPatient') else 0)))
+                        dicom_files.append((item, slice_pos, ds))
+                except Exception:
+                    # Try to read full file
+                    try:
+                        ds = pydicom.dcmread(str(item), force=True)
+                        if hasattr(ds, 'pixel_array'):
+                            slice_pos = float(getattr(ds, 'SliceLocation', 
+                                              getattr(ds, 'InstanceNumber', len(dicom_files))))
+                            dicom_files.append((item, slice_pos, ds))
+                    except Exception:
+                        continue
+    
+    find_dicom_files(folder_path)
     
     if not dicom_files:
-        raise ValueError("No valid DICOM files found in series")
+        raise ValueError("No valid DICOM files found in series. Make sure the ZIP contains DICOM files (.dcm or standard DICOM format).")
+    
+    logger.info(f"Found {len(dicom_files)} DICOM files in series")
     
     # Sort by slice position
     dicom_files.sort(key=lambda x: x[1])
@@ -301,27 +318,56 @@ def read_dicom_series(folder_path: Path) -> tuple:
     # Read all slices
     slices = []
     for f, pos, ds in dicom_files:
-        full_ds = pydicom.dcmread(str(f))
-        pixel_array = full_ds.pixel_array
-        
-        # Apply VOI LUT
         try:
-            pixel_array = apply_voi_lut(pixel_array, full_ds)
-        except Exception:
-            pass
-        
-        # Handle photometric interpretation
-        if hasattr(full_ds, 'PhotometricInterpretation'):
-            if full_ds.PhotometricInterpretation == "MONOCHROME1":
-                pixel_array = np.max(pixel_array) - pixel_array
-        
-        slices.append(pixel_array)
+            full_ds = pydicom.dcmread(str(f), force=True)
+            pixel_array = full_ds.pixel_array
+            
+            # Apply VOI LUT
+            try:
+                pixel_array = apply_voi_lut(pixel_array, full_ds)
+            except Exception:
+                pass
+            
+            # Handle photometric interpretation
+            if hasattr(full_ds, 'PhotometricInterpretation'):
+                if full_ds.PhotometricInterpretation == "MONOCHROME1":
+                    pixel_array = np.max(pixel_array) - pixel_array
+            
+            # Handle RGB images - convert to grayscale
+            if len(pixel_array.shape) == 3:
+                if pixel_array.shape[2] == 3:  # RGB
+                    pixel_array = np.mean(pixel_array, axis=2)
+                elif pixel_array.shape[0] == 3:  # RGB in first dimension
+                    pixel_array = np.mean(pixel_array, axis=0)
+            
+            slices.append(pixel_array.astype(np.float32))
+        except Exception as e:
+            logger.warning(f"Failed to read DICOM file {f}: {e}")
+            continue
+    
+    if not slices:
+        raise ValueError("Could not read any DICOM slices from the series")
+    
+    # Ensure all slices have the same shape
+    shapes = [s.shape for s in slices]
+    if len(set(shapes)) > 1:
+        # Find most common shape and resize others
+        from collections import Counter
+        most_common_shape = Counter(shapes).most_common(1)[0][0]
+        resized_slices = []
+        for s in slices:
+            if s.shape != most_common_shape:
+                img = Image.fromarray(s.astype(np.uint8))
+                img_resized = img.resize((most_common_shape[1], most_common_shape[0]), Image.Resampling.BILINEAR)
+                resized_slices.append(np.array(img_resized).astype(np.float32))
+            else:
+                resized_slices.append(s)
+        slices = resized_slices
     
     # Stack into 3D volume
     volume = np.stack(slices, axis=0)
     
     # Normalize to 0-255
-    volume = volume.astype(np.float32)
     v_min, v_max = volume.min(), volume.max()
     if v_max > v_min:
         volume = (volume - v_min) / (v_max - v_min) * 255
@@ -330,27 +376,29 @@ def read_dicom_series(folder_path: Path) -> tuple:
     # Get metadata from first slice
     first_ds = dicom_files[0][2]
     metadata = {
-        "patient_id": getattr(first_ds, 'PatientID', 'Unknown'),
-        "study_date": getattr(first_ds, 'StudyDate', 'Unknown'),
-        "modality": getattr(first_ds, 'Modality', 'Unknown'),
-        "series_description": getattr(first_ds, 'SeriesDescription', 'Unknown'),
-        "rows": getattr(first_ds, 'Rows', volume.shape[1]),
-        "columns": getattr(first_ds, 'Columns', volume.shape[2]),
-        "num_slices": len(slices),
+        "patient_id": str(getattr(first_ds, 'PatientID', 'Unknown')),
+        "study_date": str(getattr(first_ds, 'StudyDate', 'Unknown')),
+        "modality": str(getattr(first_ds, 'Modality', 'MR')),
+        "series_description": str(getattr(first_ds, 'SeriesDescription', 'Unknown')),
+        "rows": int(volume.shape[1]),
+        "columns": int(volume.shape[2]),
+        "num_slices": int(len(slices)),
         "slice_thickness": float(getattr(first_ds, 'SliceThickness', 0)) if hasattr(first_ds, 'SliceThickness') else None,
     }
     
     slice_positions = [pos for _, pos, _ in dicom_files]
     
+    logger.info(f"Loaded DICOM volume: {volume.shape}, {metadata['num_slices']} slices")
+    
     return volume, metadata, slice_positions
 
 def save_volume_as_npy(volume: np.ndarray, filepath: Path):
     """Save 3D volume as numpy array"""
-    np.save(filepath, volume)
+    np.save(filepath, volume, allow_pickle=False)
 
 def load_volume_from_npy(filepath: Path) -> np.ndarray:
     """Load 3D volume from numpy array"""
-    return np.load(filepath)
+    return np.load(filepath, allow_pickle=True)
 
 # ===================== ROUTES =====================
 
