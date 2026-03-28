@@ -2,9 +2,10 @@
 
 ## Original Problem Statement
 Build a web application for synthetic DWI (Diffusion Weighted Imaging) generation from T1/T2 MRI sequences using deep learning (GANs). The application allows researchers and radiologists to:
-- Upload T1 and T2 MRI DICOM images
+- Upload T1 and T2 MRI DICOM images (single or series)
 - Select pre-trained GAN models
 - Generate synthetic DWI images at multiple b-values (B0, B400, B800, B1000, B1400)
+- Navigate through 3D volumes slice by slice
 - Compare original vs generated images
 - Get AI-powered explanations about the synthesis results
 
@@ -14,37 +15,88 @@ Build a web application for synthetic DWI (Diffusion Weighted Imaging) generatio
 3. **Clinical Educator** - Demonstrates DWI synthesis concepts to students
 
 ## Core Requirements (Static)
-- [x] Upload T1/T2 images (DICOM format - .dcm, .dicom)
+- [x] Upload T1/T2 images (DICOM single file or ZIP series)
+- [x] Support for 3D volumes (multiple slices)
 - [x] Select from multiple pre-trained GAN models
 - [x] Generate DWI images at B0, B400, B800, B1000, B1400
+- [x] 3D slice navigation with slider
 - [x] Visual comparison of original vs synthetic images
 - [x] Download generated images
 - [x] Optional AI explanation of results
 
 ## What's Been Implemented (Jan 2026)
-### Backend (FastAPI)
-- `/api/models` - List available GAN models (cGAN v1, CycleGAN v2, SSIM-CycleGAN)
+
+### Backend (FastAPI + PyTorch)
+**API Endpoints:**
+- `/api/models` - List GAN models with weights_available status
 - `/api/jobs/create` - Create synthesis job
-- `/api/jobs/{id}/upload-t1` & `/api/jobs/{id}/upload-t2` - DICOM image upload with pydicom processing
-- `/api/jobs/{id}/upload-demo` - Generate demo MRI images
-- `/api/jobs/{id}/synthesize` - Start DWI synthesis (background task)
-- `/api/jobs/{id}` - Get job status and results
+- `/api/jobs/{id}/upload-t1` & `/api/jobs/{id}/upload-t2` - DICOM/ZIP upload
+- `/api/jobs/{id}/upload-demo?num_slices=N` - Generate 3D demo volumes
+- `/api/jobs/{id}/slice/{modality}/{index}` - Get specific slice preview
+- `/api/jobs/{id}/synthesize` - Start 3D DWI synthesis with model selection
+- `/api/jobs/{id}/dwi-slice/{b_value}/{index}` - Get generated DWI slice
 - `/api/ai/explain` - GPT-5.2 powered explanations
-- `/api/datasets` - Public dataset information (IXI, HCP, OASIS)
-- **DICOM Support**: pydicom library for reading .dcm/.dicom files with VOI LUT windowing and metadata extraction
-- Simulated GAN model using mathematical diffusion attenuation formula
+
+**GAN Models (gan_models.py):**
+- `UNetGenerator` - Conditional GAN with U-Net architecture, b-value conditioning
+- `CycleGANGenerator` - CycleGAN with ResNet blocks for unpaired translation
+- `PatchGANDiscriminator` - For adversarial training
+- `DWISynthesisModel` - High-level wrapper with preprocessing/postprocessing
+- Mathematical simulation fallback when weights not available
+
+**DICOM Processing:**
+- Single DICOM file support (.dcm, .dicom)
+- DICOM series support via ZIP file upload
+- VOI LUT windowing and normalization
+- 3D volume storage as numpy arrays (.npy)
 
 ### Frontend (React + Shadcn UI)
-- Swiss Brutalist dark theme optimized for radiology viewing
-- Control Room grid layout with 3 panels
-- Drag-and-drop upload zones for T1/T2 DICOM files
-- DICOM metadata display (rows, columns, series description)
-- B-value selector checkboxes
+- Swiss Brutalist dark theme for radiology
+- Drag-and-drop upload for DICOM/ZIP
+- Volume info display (T1: N slices, T2: N slices)
+- B-value tabs for switching between generated images
+- Slice navigation slider for 3D volumes
+- Image comparison with slider overlay
 - Model selector dropdown
-- Progress indicator during synthesis
-- Image viewer with comparison slider
-- AI Insights panel with explanations
-- Technical information tabs (B-values, ADC, Clinical)
+- AI Insights panel
+
+## Technical Architecture
+```
+[DICOM/ZIP Upload] → [pydicom processing] → [numpy 3D array]
+                                               ↓
+[GAN Model Selection] → [UNet/CycleGAN] → [3D DWI Volume]
+      ↓                                        ↓
+[weights/*.pth] (if available)           [per-slice base64]
+      ↓                                        ↓
+[Trained inference]                     [Slice navigation UI]
+      OR
+[Mathematical simulation]
+```
+
+## Prioritized Backlog
+
+### P0 (Critical) - DONE
+- [x] DICOM series support via ZIP
+- [x] 3D volume synthesis
+- [x] Slice navigation UI
+- [x] GAN model architecture (PyTorch)
+
+### P1 (Important)
+- [ ] Pre-trained weights for GAN models (requires training on IXI/HCP datasets)
+- [ ] ADC map calculation from multiple b-values
+- [ ] DICOM export of generated images
+- [ ] Batch processing for multiple subjects
+
+### P2 (Nice to Have)
+- [ ] Model training interface
+- [ ] Quantitative metrics (SNR, SSIM vs real DWI)
+- [ ] Multi-planar reconstruction (sagittal, coronal views)
+- [ ] Collaborative annotations
+
+## Notes
+- **GAN models are SIMULATED** using mathematical diffusion attenuation when no weights (.pth) files are present
+- For production use, train models on real paired T1/T2 + DWI datasets
+- Clinical validation required before diagnostic use
 
 ## Prioritized Backlog
 

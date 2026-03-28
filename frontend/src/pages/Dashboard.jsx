@@ -13,12 +13,15 @@ import {
   CaretRight,
   CheckCircle,
   Warning,
-  X
+  X,
+  Cube,
+  Stack
 } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Slider } from '@/components/ui/slider';
 import {
   Tooltip,
   TooltipContent,
@@ -32,6 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import SliceViewer from '@/components/SliceViewer';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -47,7 +51,11 @@ export default function Dashboard() {
   const [t2Preview, setT2Preview] = useState(null);
   const [t1Metadata, setT1Metadata] = useState(null);
   const [t2Metadata, setT2Metadata] = useState(null);
+  const [t1Slices, setT1Slices] = useState(1);
+  const [t2Slices, setT2Slices] = useState(1);
+  const [currentSlice, setCurrentSlice] = useState(0);
   const [generatedImages, setGeneratedImages] = useState({});
+  const [generatedVolumes, setGeneratedVolumes] = useState({});
   const [activeBValue, setActiveBValue] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -55,6 +63,7 @@ export default function Dashboard() {
   const [isLoadingAI, setIsLoadingAI] = useState(false);
   const [showComparison, setShowComparison] = useState(false);
   const [comparisonPosition, setComparisonPosition] = useState(50);
+  const [viewMode, setViewMode] = useState('single'); // 'single' or '3d'
 
   // Fetch available models
   useEffect(() => {
@@ -82,13 +91,18 @@ export default function Dashboard() {
           
           if (job.t1_preview) setT1Preview(job.t1_preview);
           if (job.t2_preview) setT2Preview(job.t2_preview);
+          if (job.t1_slices) setT1Slices(job.t1_slices);
+          if (job.t2_slices) setT2Slices(job.t2_slices);
           if (job.generated_images) {
             setGeneratedImages(job.generated_images);
+          }
+          if (job.generated_volumes) {
+            setGeneratedVolumes(job.generated_volumes);
           }
           
           if (job.status === 'completed') {
             setIsProcessing(false);
-            toast.success('Síntese DWI concluída!');
+            toast.success('Síntese DWI 3D concluída!');
           } else if (job.status === 'failed') {
             setIsProcessing(false);
             toast.error(`Erro: ${job.error_message || 'Falha desconhecida'}`);
@@ -107,8 +121,12 @@ export default function Dashboard() {
       setJobId(response.data.job_id);
       setJobStatus({ status: 'pending' });
       setGeneratedImages({});
+      setGeneratedVolumes({});
       setT1Preview(null);
       setT2Preview(null);
+      setT1Slices(1);
+      setT2Slices(1);
+      setCurrentSlice(0);
       setProgress(0);
       return response.data.job_id;
     } catch (error) {
@@ -127,20 +145,30 @@ export default function Dashboard() {
     formData.append('file', file);
 
     try {
+      const isZip = file.name.toLowerCase().endsWith('.zip');
       const response = await axios.post(`${API}/jobs/${currentJobId}/upload-${type}`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
       
-      // Handle DICOM preview and metadata
+      // Handle response
       if (response.data.preview) {
         if (type === 't1') {
           setT1Preview(response.data.preview);
           setT1Metadata(response.data.metadata);
+          setT1Slices(response.data.num_slices || 1);
         } else {
           setT2Preview(response.data.preview);
           setT2Metadata(response.data.metadata);
+          setT2Slices(response.data.num_slices || 1);
         }
-        toast.success(`DICOM ${type.toUpperCase()} carregado com sucesso`);
+        
+        const numSlices = response.data.num_slices || 1;
+        if (numSlices > 1) {
+          toast.success(`Série DICOM ${type.toUpperCase()} carregada: ${numSlices} slices`);
+          setViewMode('3d');
+        } else {
+          toast.success(`DICOM ${type.toUpperCase()} carregado`);
+        }
       } else {
         // Refresh job status to get preview for non-DICOM files
         const jobResponse = await axios.get(`${API}/jobs/${currentJobId}`);
@@ -161,13 +189,42 @@ export default function Dashboard() {
     }
 
     try {
-      const response = await axios.post(`${API}/jobs/${currentJobId}/upload-demo`);
+      // Generate 3D demo volume with 10 slices
+      const response = await axios.post(`${API}/jobs/${currentJobId}/upload-demo?num_slices=10`);
       setT1Preview(response.data.t1_preview);
       setT2Preview(response.data.t2_preview);
-      toast.success('Imagens demo geradas');
+      setT1Slices(response.data.num_slices || 1);
+      setT2Slices(response.data.num_slices || 1);
+      setCurrentSlice(response.data.current_slice || 0);
+      setViewMode('3d');
+      toast.success(`Volume 3D demo gerado: ${response.data.num_slices} slices`);
     } catch (error) {
-      toast.error('Falha ao gerar imagens demo');
+      toast.error('Falha ao gerar volume demo');
     }
+  };
+
+  const fetchSlice = async (modality, sliceIndex) => {
+    if (!jobId) return null;
+    try {
+      const response = await axios.get(`${API}/jobs/${jobId}/slice/${modality}/${sliceIndex}`);
+      return response.data.preview;
+    } catch (error) {
+      console.error(`Failed to fetch ${modality} slice ${sliceIndex}:`, error);
+      return null;
+    }
+  };
+
+  const handleSliceChange = async (newSlice) => {
+    setCurrentSlice(newSlice);
+    
+    // Fetch new slice previews
+    const [t1Slice, t2Slice] = await Promise.all([
+      fetchSlice('t1', newSlice),
+      fetchSlice('t2', newSlice)
+    ]);
+    
+    if (t1Slice) setT1Preview(t1Slice);
+    if (t2Slice) setT2Preview(t2Slice);
   };
 
   const startSynthesis = async () => {
@@ -184,11 +241,13 @@ export default function Dashboard() {
     try {
       setIsProcessing(true);
       setProgress(0);
+      const numSlices = Math.max(t1Slices, t2Slices);
       await axios.post(`${API}/jobs/${jobId}/synthesize`, {
         job_id: jobId,
-        b_values: selectedBValues
+        b_values: selectedBValues,
+        model_id: selectedModel
       });
-      toast.info('Processamento iniciado...');
+      toast.info(`Processamento 3D iniciado: ${numSlices} slices x ${selectedBValues.length} b-values`);
     } catch (error) {
       setIsProcessing(false);
       toast.error('Falha ao iniciar síntese');
@@ -225,8 +284,18 @@ export default function Dashboard() {
 
     const link = document.createElement('a');
     link.href = `data:image/png;base64,${imageData}`;
-    link.download = `dwi_b${bValue}.png`;
+    link.download = `dwi_b${bValue}_slice${currentSlice}.png`;
     link.click();
+  };
+
+  const getCurrentDWISlice = () => {
+    // Get current slice from generated volumes
+    const volume = generatedVolumes[activeBValue];
+    if (volume && volume[currentSlice]) {
+      return volume[currentSlice];
+    }
+    // Fall back to single image
+    return generatedImages[activeBValue];
   };
 
   const handleDrop = useCallback((e, type) => {
@@ -327,7 +396,7 @@ export default function Dashboard() {
                       id="t1-input"
                       type="file" 
                       className="hidden" 
-                      accept=".dcm,.dicom,.nii,.nii.gz,.png,.jpg,.jpeg"
+                      accept=".dcm,.dicom,.zip,.nii,.nii.gz,.png,.jpg,.jpeg"
                       onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't1')}
                     />
                     {t1Preview ? (
@@ -340,9 +409,15 @@ export default function Dashboard() {
                         <span className="absolute top-1 left-1 bg-[#F5D000] text-black text-xs font-mono px-2 py-0.5">
                           T1
                         </span>
+                        {t1Slices > 1 && (
+                          <span className="absolute top-1 right-1 bg-[#F5D000] text-black text-[10px] font-mono px-1 flex items-center gap-1">
+                            <Stack size={12} weight="bold" />
+                            {t1Slices}
+                          </span>
+                        )}
                         {t1Metadata && (
                           <span className="absolute bottom-1 left-1 bg-black/80 text-[#00E5FF] text-[10px] font-mono px-1">
-                            DICOM {t1Metadata.rows}x{t1Metadata.columns}
+                            {t1Metadata.rows}x{t1Metadata.columns}
                           </span>
                         )}
                       </div>
@@ -350,7 +425,7 @@ export default function Dashboard() {
                       <div className="py-4">
                         <Upload size={24} className="mx-auto mb-2 text-gray-500" />
                         <p className="text-sm text-gray-400">T1 DICOM</p>
-                        <p className="text-xs text-gray-600 mt-1">.dcm, .dicom</p>
+                        <p className="text-xs text-gray-600 mt-1">.dcm ou .zip (série)</p>
                       </div>
                     )}
                   </div>
@@ -367,7 +442,7 @@ export default function Dashboard() {
                       id="t2-input"
                       type="file" 
                       className="hidden" 
-                      accept=".dcm,.dicom,.nii,.nii.gz,.png,.jpg,.jpeg"
+                      accept=".dcm,.dicom,.zip,.nii,.nii.gz,.png,.jpg,.jpeg"
                       onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't2')}
                     />
                     {t2Preview ? (
@@ -380,9 +455,15 @@ export default function Dashboard() {
                         <span className="absolute top-1 left-1 bg-[#00E5FF] text-black text-xs font-mono px-2 py-0.5">
                           T2
                         </span>
+                        {t2Slices > 1 && (
+                          <span className="absolute top-1 right-1 bg-[#00E5FF] text-black text-[10px] font-mono px-1 flex items-center gap-1">
+                            <Stack size={12} weight="bold" />
+                            {t2Slices}
+                          </span>
+                        )}
                         {t2Metadata && (
                           <span className="absolute bottom-1 left-1 bg-black/80 text-[#00E5FF] text-[10px] font-mono px-1">
-                            DICOM {t2Metadata.rows}x{t2Metadata.columns}
+                            {t2Metadata.rows}x{t2Metadata.columns}
                           </span>
                         )}
                       </div>
@@ -390,10 +471,24 @@ export default function Dashboard() {
                       <div className="py-4">
                         <Upload size={24} className="mx-auto mb-2 text-gray-500" />
                         <p className="text-sm text-gray-400">T2 DICOM</p>
-                        <p className="text-xs text-gray-600 mt-1">.dcm, .dicom</p>
+                        <p className="text-xs text-gray-600 mt-1">.dcm ou .zip (série)</p>
                       </div>
                     )}
                   </div>
+
+                  {/* Volume Info */}
+                  {(t1Slices > 1 || t2Slices > 1) && (
+                    <div className="mb-3 p-3 border border-[#00E5FF]/30 bg-[#00E5FF]/5">
+                      <div className="flex items-center gap-2 mb-2">
+                        <Cube size={16} className="text-[#00E5FF]" />
+                        <h4 className="text-xs font-mono text-[#00E5FF]">VOLUME 3D</h4>
+                      </div>
+                      <div className="text-xs font-mono text-gray-400 space-y-1">
+                        {t1Slices > 1 && <p>T1: {t1Slices} slices</p>}
+                        {t2Slices > 1 && <p>T2: {t2Slices} slices</p>}
+                      </div>
+                    </div>
+                  )}
 
                   {/* DICOM Metadata Display */}
                   {(t1Metadata || t2Metadata) && (
@@ -515,7 +610,7 @@ export default function Dashboard() {
 
             {/* Image Display */}
             <div className="flex-1 image-viewer p-4">
-              {generatedImages[activeBValue] ? (
+              {getCurrentDWISlice() ? (
                 <div className="relative w-full h-full flex items-center justify-center">
                   {showComparison && t2Preview ? (
                     <div className="image-compare-container">
@@ -529,7 +624,7 @@ export default function Dashboard() {
                         style={{ width: `${comparisonPosition}%` }}
                       >
                         <img 
-                          src={`data:image/png;base64,${generatedImages[activeBValue]}`}
+                          src={`data:image/png;base64,${getCurrentDWISlice()}`}
                           alt={`DWI B${activeBValue}`}
                           className="w-full h-full object-contain mri-image"
                           style={{ width: `${100 / (comparisonPosition / 100)}%` }}
@@ -560,11 +655,11 @@ export default function Dashboard() {
                       </div>
                     </div>
                   ) : (
-                    <div className="text-center">
+                    <div className="text-center w-full">
                       <img 
-                        src={`data:image/png;base64,${generatedImages[activeBValue]}`}
+                        src={`data:image/png;base64,${getCurrentDWISlice()}`}
                         alt={`DWI B${activeBValue}`}
-                        className="max-w-full max-h-[70vh] object-contain mri-image mx-auto"
+                        className="max-w-full max-h-[50vh] object-contain mri-image mx-auto"
                       />
                       <div className="mt-4 flex items-center justify-center gap-4">
                         <span className="font-mono text-lg text-[#F5D000]">
@@ -573,6 +668,11 @@ export default function Dashboard() {
                         <span className="text-xs text-gray-500">
                           {activeBValue === 0 ? 'Baseline (sem difusão)' : `${activeBValue} s/mm²`}
                         </span>
+                        {(generatedVolumes[activeBValue]?.length > 1) && (
+                          <span className="text-xs text-[#00E5FF] font-mono">
+                            Slice {currentSlice + 1}/{generatedVolumes[activeBValue].length}
+                          </span>
+                        )}
                       </div>
                     </div>
                   )}
@@ -588,6 +688,26 @@ export default function Dashboard() {
                 </div>
               )}
             </div>
+
+            {/* Slice Navigation */}
+            {(Object.keys(generatedVolumes).length > 0 && generatedVolumes[activeBValue]?.length > 1) && (
+              <div className="px-4 py-3 border-t border-[#262626] bg-[#0a0a0a]">
+                <div className="flex items-center gap-4">
+                  <span className="text-xs font-mono text-gray-500 w-16">SLICE</span>
+                  <Slider
+                    data-testid="dwi-slice-slider"
+                    value={[currentSlice]}
+                    onValueChange={([v]) => setCurrentSlice(v)}
+                    max={(generatedVolumes[activeBValue]?.length || 1) - 1}
+                    step={1}
+                    className="flex-1"
+                  />
+                  <span className="text-xs font-mono text-[#00E5FF] w-20 text-right">
+                    {currentSlice + 1} / {generatedVolumes[activeBValue]?.length}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* Bottom Controls */}
             {Object.keys(generatedImages).length > 0 && (

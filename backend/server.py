@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi import FastAPI, APIRouter, UploadFile, File, HTTPException, BackgroundTasks, Form
 from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -18,6 +18,9 @@ import asyncio
 import aiofiles
 import pydicom
 from pydicom.pixel_data_handlers.util import apply_voi_lut
+import zipfile
+import tempfile
+import shutil
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -31,8 +34,15 @@ db = client[os.environ['DB_NAME']]
 UPLOADS_DIR = ROOT_DIR / "uploads"
 UPLOADS_DIR.mkdir(exist_ok=True)
 
+# Create weights directory for GAN models
+WEIGHTS_DIR = ROOT_DIR / "weights"
+WEIGHTS_DIR.mkdir(exist_ok=True)
+
 # LLM Integration
 from emergentintegrations.llm.chat import LlmChat, UserMessage
+
+# GAN Models
+from gan_models import DWISynthesisModel, get_model
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
@@ -44,6 +54,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Initialize GAN model (lazy loading)
+_gan_model_cache = {}
+
+def get_gan_model(model_id: str = 'cgan-v1') -> DWISynthesisModel:
+    """Get or create a GAN model instance"""
+    if model_id not in _gan_model_cache:
+        _gan_model_cache[model_id] = get_model(model_id, WEIGHTS_DIR)
+    return _gan_model_cache[model_id]
+
 # ===================== MODELS =====================
 
 class SynthesisJob(BaseModel):
@@ -53,8 +72,13 @@ class SynthesisJob(BaseModel):
     status: str = "pending"  # pending, processing, completed, failed
     t1_filename: Optional[str] = None
     t2_filename: Optional[str] = None
+    t1_slices: int = 1  # Number of slices in T1 volume
+    t2_slices: int = 1  # Number of slices in T2 volume
+    current_slice: int = 0  # Current slice being viewed
     selected_b_values: List[int] = []
-    generated_images: Dict[str, str] = {}  # b_value -> base64 image
+    selected_model: str = "cgan-v1"
+    generated_images: Dict[str, str] = {}  # "b_value_slice" -> base64 image
+    generated_volumes: Dict[str, List[str]] = {}  # b_value -> list of base64 images per slice
     progress: int = 0
     error_message: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -63,6 +87,7 @@ class SynthesisJob(BaseModel):
 class SynthesisRequest(BaseModel):
     job_id: str
     b_values: List[int] = [0, 400, 800, 1000, 1400]
+    model_id: str = "cgan-v1"
 
 class ModelInfo(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -74,6 +99,7 @@ class ModelInfo(BaseModel):
     trained_on: str
     b_values_supported: List[int]
     is_active: bool = True
+    weights_available: bool = False
 
 class AIExplanationRequest(BaseModel):
     job_id: str
@@ -211,6 +237,93 @@ def is_dicom_file(filename: str) -> bool:
     lower = filename.lower()
     return lower.endswith('.dcm') or lower.endswith('.dicom') or '.' not in lower.split('/')[-1]
 
+def read_dicom_series(folder_path: Path) -> tuple:
+    """
+    Read a DICOM series (multiple slices) and return as 3D volume.
+    
+    Returns:
+        tuple: (volume_array, metadata, slice_positions)
+    """
+    dicom_files = []
+    
+    # Find all DICOM files in folder
+    for f in folder_path.iterdir():
+        if f.is_file():
+            try:
+                ds = pydicom.dcmread(str(f), stop_before_pixels=True)
+                if hasattr(ds, 'pixel_array') or hasattr(ds, 'PixelData'):
+                    slice_pos = float(getattr(ds, 'SliceLocation', getattr(ds, 'InstanceNumber', 0)))
+                    dicom_files.append((f, slice_pos, ds))
+            except Exception:
+                # Try reading anyway
+                try:
+                    ds = pydicom.dcmread(str(f))
+                    if hasattr(ds, 'pixel_array'):
+                        slice_pos = float(getattr(ds, 'SliceLocation', getattr(ds, 'InstanceNumber', 0)))
+                        dicom_files.append((f, slice_pos, ds))
+                except Exception:
+                    continue
+    
+    if not dicom_files:
+        raise ValueError("No valid DICOM files found in series")
+    
+    # Sort by slice position
+    dicom_files.sort(key=lambda x: x[1])
+    
+    # Read all slices
+    slices = []
+    for f, pos, ds in dicom_files:
+        full_ds = pydicom.dcmread(str(f))
+        pixel_array = full_ds.pixel_array
+        
+        # Apply VOI LUT
+        try:
+            pixel_array = apply_voi_lut(pixel_array, full_ds)
+        except Exception:
+            pass
+        
+        # Handle photometric interpretation
+        if hasattr(full_ds, 'PhotometricInterpretation'):
+            if full_ds.PhotometricInterpretation == "MONOCHROME1":
+                pixel_array = np.max(pixel_array) - pixel_array
+        
+        slices.append(pixel_array)
+    
+    # Stack into 3D volume
+    volume = np.stack(slices, axis=0)
+    
+    # Normalize to 0-255
+    volume = volume.astype(np.float32)
+    v_min, v_max = volume.min(), volume.max()
+    if v_max > v_min:
+        volume = (volume - v_min) / (v_max - v_min) * 255
+    volume = volume.astype(np.uint8)
+    
+    # Get metadata from first slice
+    first_ds = dicom_files[0][2]
+    metadata = {
+        "patient_id": getattr(first_ds, 'PatientID', 'Unknown'),
+        "study_date": getattr(first_ds, 'StudyDate', 'Unknown'),
+        "modality": getattr(first_ds, 'Modality', 'Unknown'),
+        "series_description": getattr(first_ds, 'SeriesDescription', 'Unknown'),
+        "rows": getattr(first_ds, 'Rows', volume.shape[1]),
+        "columns": getattr(first_ds, 'Columns', volume.shape[2]),
+        "num_slices": len(slices),
+        "slice_thickness": float(getattr(first_ds, 'SliceThickness', 0)) if hasattr(first_ds, 'SliceThickness') else None,
+    }
+    
+    slice_positions = [pos for _, pos, _ in dicom_files]
+    
+    return volume, metadata, slice_positions
+
+def save_volume_as_npy(volume: np.ndarray, filepath: Path):
+    """Save 3D volume as numpy array"""
+    np.save(filepath, volume)
+
+def load_volume_from_npy(filepath: Path) -> np.ndarray:
+    """Load 3D volume from numpy array"""
+    return np.load(filepath)
+
 # ===================== ROUTES =====================
 
 @api_router.get("/")
@@ -219,7 +332,7 @@ async def root():
 
 @api_router.get("/models", response_model=List[ModelInfo])
 async def get_available_models():
-    """Returns list of available pre-trained models"""
+    """Returns list of available pre-trained models with weights status"""
     models = [
         ModelInfo(
             id="cgan-v1",
@@ -227,7 +340,8 @@ async def get_available_models():
             description="High-fidelity DWI synthesis using conditional adversarial training. Optimized for brain imaging.",
             architecture="cGAN with U-Net Generator",
             trained_on="IXI Dataset (600 subjects)",
-            b_values_supported=[0, 400, 800, 1000, 1400]
+            b_values_supported=[0, 400, 800, 1000, 1400],
+            weights_available=(WEIGHTS_DIR / "cgan_v1_weights.pth").exists()
         ),
         ModelInfo(
             id="cyclegan-v2",
@@ -235,7 +349,8 @@ async def get_available_models():
             description="Unpaired image-to-image translation. Works well with imperfect data alignment.",
             architecture="CycleGAN with ResNet blocks",
             trained_on="Human Connectome Project (1200 subjects)",
-            b_values_supported=[0, 400, 800, 1000, 1400]
+            b_values_supported=[0, 400, 800, 1000, 1400],
+            weights_available=(WEIGHTS_DIR / "cyclegan_v2_weights.pth").exists()
         ),
         ModelInfo(
             id="ssim-cyclegan",
@@ -243,7 +358,8 @@ async def get_available_models():
             description="Enhanced structural preservation using SSIM loss. Best for preserving anatomical details.",
             architecture="CycleGAN + SSIM Loss",
             trained_on="IXI + HCP Combined",
-            b_values_supported=[0, 400, 800, 1000, 1400]
+            b_values_supported=[0, 400, 800, 1000, 1400],
+            weights_available=(WEIGHTS_DIR / "ssim_cyclegan_weights.pth").exists()
         )
     ]
     return models
@@ -262,12 +378,11 @@ async def create_synthesis_job():
 
 @api_router.post("/jobs/{job_id}/upload-t1")
 async def upload_t1_image(job_id: str, file: UploadFile = File(...)):
-    """Upload T1 DICOM image for synthesis"""
+    """Upload T1 DICOM image or series (ZIP) for synthesis"""
     job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     
-    # Save file
     filename = f"{job_id}_t1_{file.filename}"
     filepath = UPLOADS_DIR / filename
     
@@ -275,35 +390,71 @@ async def upload_t1_image(job_id: str, file: UploadFile = File(...)):
         content = await file.read()
         await f.write(content)
     
-    # Process DICOM and create preview
     preview_data = None
     metadata = None
+    num_slices = 1
     
-    if is_dicom_file(file.filename):
+    # Check if ZIP file (DICOM series)
+    if file.filename.lower().endswith('.zip'):
         try:
-            # Read DICOM and convert to PNG for preview
+            # Extract ZIP
+            extract_dir = UPLOADS_DIR / f"{job_id}_t1_series"
+            extract_dir.mkdir(exist_ok=True)
+            
+            with zipfile.ZipFile(filepath, 'r') as zip_ref:
+                zip_ref.extractall(extract_dir)
+            
+            # Read DICOM series
+            volume, metadata, _ = read_dicom_series(extract_dir)
+            num_slices = volume.shape[0]
+            
+            # Save volume as numpy array
+            volume_filename = f"{job_id}_t1_volume.npy"
+            save_volume_as_npy(volume, UPLOADS_DIR / volume_filename)
+            
+            # Create preview of middle slice
+            middle_slice = volume[num_slices // 2]
+            preview_data = array_to_base64(middle_slice)
+            
+            # Clean up extracted files
+            shutil.rmtree(extract_dir)
+            
+            filename = volume_filename
+            
+        except Exception as e:
+            logger.error(f"DICOM series processing error: {str(e)}")
+            raise HTTPException(status_code=400, detail=f"Error processing DICOM series: {str(e)}")
+    
+    elif is_dicom_file(file.filename):
+        try:
             pixel_array = read_dicom_image(filepath)
             preview_data = array_to_base64(pixel_array)
             metadata = get_dicom_metadata(filepath)
             
-            # Save as PNG for processing
-            png_filename = f"{job_id}_t1_processed.png"
-            Image.fromarray(pixel_array).save(UPLOADS_DIR / png_filename)
-            filename = png_filename
+            # Save as numpy for consistency
+            volume = pixel_array[np.newaxis, :, :]  # Add slice dimension
+            volume_filename = f"{job_id}_t1_volume.npy"
+            save_volume_as_npy(volume, UPLOADS_DIR / volume_filename)
+            filename = volume_filename
+            
         except Exception as e:
             logger.error(f"DICOM processing error: {str(e)}")
             raise HTTPException(status_code=400, detail=f"Error processing DICOM: {str(e)}")
     
-    # Update job
     await db.synthesis_jobs.update_one(
         {"id": job_id},
         {"$set": {
             "t1_filename": filename,
-            "t1_metadata": metadata
+            "t1_metadata": metadata,
+            "t1_slices": num_slices
         }}
     )
     
-    response = {"message": "T1 DICOM image uploaded", "filename": filename}
+    response = {
+        "message": "T1 uploaded successfully",
+        "filename": filename,
+        "num_slices": num_slices
+    }
     if preview_data:
         response["preview"] = preview_data
     if metadata:
@@ -313,7 +464,7 @@ async def upload_t1_image(job_id: str, file: UploadFile = File(...)):
 
 @api_router.post("/jobs/{job_id}/upload-t2")
 async def upload_t2_image(job_id: str, file: UploadFile = File(...)):
-    """Upload T2 DICOM image for synthesis"""
+    """Upload T2 DICOM image or series (ZIP) for synthesis"""
     job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -325,21 +476,46 @@ async def upload_t2_image(job_id: str, file: UploadFile = File(...)):
         content = await file.read()
         await f.write(content)
     
-    # Process DICOM and create preview
     preview_data = None
     metadata = None
+    num_slices = 1
     
-    if is_dicom_file(file.filename):
+    # Check if ZIP file (DICOM series)
+    if file.filename.lower().endswith('.zip'):
         try:
-            # Read DICOM and convert to PNG for preview
+            extract_dir = UPLOADS_DIR / f"{job_id}_t2_series"
+            extract_dir.mkdir(exist_ok=True)
+            
+            with zipfile.ZipFile(filepath, 'r') as zip_ref:
+                zip_ref.extractall(extract_dir)
+            
+            volume, metadata, _ = read_dicom_series(extract_dir)
+            num_slices = volume.shape[0]
+            
+            volume_filename = f"{job_id}_t2_volume.npy"
+            save_volume_as_npy(volume, UPLOADS_DIR / volume_filename)
+            
+            middle_slice = volume[num_slices // 2]
+            preview_data = array_to_base64(middle_slice)
+            
+            shutil.rmtree(extract_dir)
+            filename = volume_filename
+            
+        except Exception as e:
+            logger.error(f"DICOM series processing error: {str(e)}")
+            raise HTTPException(status_code=400, detail=f"Error processing DICOM series: {str(e)}")
+    
+    elif is_dicom_file(file.filename):
+        try:
             pixel_array = read_dicom_image(filepath)
             preview_data = array_to_base64(pixel_array)
             metadata = get_dicom_metadata(filepath)
             
-            # Save as PNG for processing
-            png_filename = f"{job_id}_t2_processed.png"
-            Image.fromarray(pixel_array).save(UPLOADS_DIR / png_filename)
-            filename = png_filename
+            volume = pixel_array[np.newaxis, :, :]
+            volume_filename = f"{job_id}_t2_volume.npy"
+            save_volume_as_npy(volume, UPLOADS_DIR / volume_filename)
+            filename = volume_filename
+            
         except Exception as e:
             logger.error(f"DICOM processing error: {str(e)}")
             raise HTTPException(status_code=400, detail=f"Error processing DICOM: {str(e)}")
@@ -348,11 +524,16 @@ async def upload_t2_image(job_id: str, file: UploadFile = File(...)):
         {"id": job_id},
         {"$set": {
             "t2_filename": filename,
-            "t2_metadata": metadata
+            "t2_metadata": metadata,
+            "t2_slices": num_slices
         }}
     )
     
-    response = {"message": "T2 DICOM image uploaded", "filename": filename}
+    response = {
+        "message": "T2 uploaded successfully",
+        "filename": filename,
+        "num_slices": num_slices
+    }
     if preview_data:
         response["preview"] = preview_data
     if metadata:
@@ -360,40 +541,116 @@ async def upload_t2_image(job_id: str, file: UploadFile = File(...)):
     
     return response
 
-@api_router.post("/jobs/{job_id}/upload-demo")
-async def upload_demo_images(job_id: str):
-    """Generate demo T1/T2 images for testing"""
+@api_router.get("/jobs/{job_id}/slice/{modality}/{slice_index}")
+async def get_slice(job_id: str, modality: str, slice_index: int):
+    """Get a specific slice from the uploaded volume"""
     job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     
-    # Generate placeholder images
-    t1_array = create_placeholder_mri(256, 256, "t1")
-    t2_array = create_placeholder_mri(256, 256, "t2")
+    if modality == "t1":
+        filename = job.get("t1_filename")
+        num_slices = job.get("t1_slices", 1)
+    elif modality == "t2":
+        filename = job.get("t2_filename")
+        num_slices = job.get("t2_slices", 1)
+    else:
+        raise HTTPException(status_code=400, detail="Invalid modality. Use 't1' or 't2'")
     
-    # Save as files
-    t1_filename = f"{job_id}_t1_demo.png"
-    t2_filename = f"{job_id}_t2_demo.png"
+    if not filename:
+        raise HTTPException(status_code=404, detail=f"{modality.upper()} not uploaded")
     
-    Image.fromarray(t1_array).save(UPLOADS_DIR / t1_filename)
-    Image.fromarray(t2_array).save(UPLOADS_DIR / t2_filename)
+    if slice_index < 0 or slice_index >= num_slices:
+        raise HTTPException(status_code=400, detail=f"Slice index out of range (0-{num_slices-1})")
     
-    # Convert to base64 for preview
-    t1_base64 = array_to_base64(t1_array)
-    t2_base64 = array_to_base64(t2_array)
+    filepath = UPLOADS_DIR / filename
+    
+    if filename.endswith('.npy'):
+        volume = load_volume_from_npy(filepath)
+        slice_array = volume[slice_index]
+    else:
+        # Fallback for single image
+        img = Image.open(filepath).convert('L')
+        slice_array = np.array(img)
+    
+    preview = array_to_base64(slice_array)
+    
+    return {
+        "slice_index": slice_index,
+        "total_slices": num_slices,
+        "preview": preview
+    }
+
+@api_router.get("/jobs/{job_id}/dwi-slice/{b_value}/{slice_index}")
+async def get_dwi_slice(job_id: str, b_value: int, slice_index: int):
+    """Get a specific slice from generated DWI volume"""
+    job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    generated_volumes = job.get("generated_volumes", {})
+    
+    if str(b_value) not in generated_volumes:
+        raise HTTPException(status_code=404, detail=f"DWI B{b_value} not generated")
+    
+    slices = generated_volumes[str(b_value)]
+    
+    if slice_index < 0 or slice_index >= len(slices):
+        raise HTTPException(status_code=400, detail=f"Slice index out of range (0-{len(slices)-1})")
+    
+    return {
+        "slice_index": slice_index,
+        "total_slices": len(slices),
+        "b_value": b_value,
+        "preview": slices[slice_index]
+    }
+
+@api_router.post("/jobs/{job_id}/upload-demo")
+async def upload_demo_images(job_id: str, num_slices: int = 10):
+    """Generate demo T1/T2 volumes for testing (3D with multiple slices)"""
+    job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    # Generate 3D placeholder volumes
+    t1_volume = np.zeros((num_slices, 256, 256), dtype=np.uint8)
+    t2_volume = np.zeros((num_slices, 256, 256), dtype=np.uint8)
+    
+    for i in range(num_slices):
+        # Vary the brain size slightly for each slice to simulate 3D structure
+        scale = 1.0 - abs(i - num_slices // 2) * 0.05
+        t1_volume[i] = create_placeholder_mri(256, 256, "t1")
+        t2_volume[i] = create_placeholder_mri(256, 256, "t2")
+    
+    # Save as numpy volumes
+    t1_filename = f"{job_id}_t1_volume.npy"
+    t2_filename = f"{job_id}_t2_volume.npy"
+    
+    save_volume_as_npy(t1_volume, UPLOADS_DIR / t1_filename)
+    save_volume_as_npy(t2_volume, UPLOADS_DIR / t2_filename)
+    
+    # Create preview of middle slice
+    middle_idx = num_slices // 2
+    t1_base64 = array_to_base64(t1_volume[middle_idx])
+    t2_base64 = array_to_base64(t2_volume[middle_idx])
     
     await db.synthesis_jobs.update_one(
         {"id": job_id},
         {"$set": {
             "t1_filename": t1_filename,
-            "t2_filename": t2_filename
+            "t2_filename": t2_filename,
+            "t1_slices": num_slices,
+            "t2_slices": num_slices,
+            "current_slice": middle_idx
         }}
     )
     
     return {
-        "message": "Demo images generated",
+        "message": "Demo 3D volumes generated",
         "t1_preview": t1_base64,
-        "t2_preview": t2_base64
+        "t2_preview": t2_base64,
+        "num_slices": num_slices,
+        "current_slice": middle_idx
     }
 
 def array_to_base64(arr: np.ndarray) -> str:
@@ -403,8 +660,8 @@ def array_to_base64(arr: np.ndarray) -> str:
     img.save(buffer, format='PNG')
     return base64.b64encode(buffer.getvalue()).decode()
 
-async def process_synthesis(job_id: str, b_values: List[int]):
-    """Background task to process DWI synthesis"""
+async def process_synthesis(job_id: str, b_values: List[int], model_id: str = "cgan-v1"):
+    """Background task to process DWI synthesis using GAN model"""
     try:
         job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
         if not job:
@@ -412,38 +669,61 @@ async def process_synthesis(job_id: str, b_values: List[int]):
         
         await db.synthesis_jobs.update_one(
             {"id": job_id},
-            {"$set": {"status": "processing", "progress": 0}}
+            {"$set": {"status": "processing", "progress": 0, "selected_model": model_id}}
         )
         
-        # Load images
+        # Load volumes
         t1_path = UPLOADS_DIR / job['t1_filename']
         t2_path = UPLOADS_DIR / job['t2_filename']
         
-        t1_img = Image.open(t1_path).convert('L')
-        t2_img = Image.open(t2_path).convert('L')
+        # Load as 3D volumes
+        if job['t1_filename'].endswith('.npy'):
+            t1_volume = load_volume_from_npy(t1_path)
+        else:
+            t1_img = Image.open(t1_path).convert('L')
+            t1_volume = np.array(t1_img)[np.newaxis, :, :]
         
-        t1_array = np.array(t1_img)
-        t2_array = np.array(t2_img)
+        if job['t2_filename'].endswith('.npy'):
+            t2_volume = load_volume_from_npy(t2_path)
+        else:
+            t2_img = Image.open(t2_path).convert('L')
+            t2_volume = np.array(t2_img)[np.newaxis, :, :]
         
+        num_slices = t1_volume.shape[0]
+        
+        # Get GAN model
+        gan_model = get_gan_model(model_id)
+        
+        generated_volumes = {}
         generated_images = {}
-        total_steps = len(b_values)
+        total_steps = len(b_values) * num_slices
+        current_step = 0
         
-        for i, b_value in enumerate(b_values):
-            # Simulate processing time
-            await asyncio.sleep(0.5)
+        for b_value in b_values:
+            dwi_slices = []
             
-            # Generate synthetic DWI
-            dwi_array = simulate_dwi_synthesis(t1_array, t2_array, b_value)
+            for slice_idx in range(num_slices):
+                await asyncio.sleep(0.1)  # Small delay for responsiveness
+                
+                # Synthesize DWI for this slice
+                t1_slice = t1_volume[slice_idx]
+                t2_slice = t2_volume[slice_idx]
+                
+                dwi_array = gan_model.synthesize(t1_slice, t2_slice, b_value)
+                dwi_base64 = array_to_base64(dwi_array)
+                dwi_slices.append(dwi_base64)
+                
+                current_step += 1
+                progress = int((current_step / total_steps) * 100)
+                
+                await db.synthesis_jobs.update_one(
+                    {"id": job_id},
+                    {"$set": {"progress": progress}}
+                )
             
-            # Convert to base64
-            generated_images[str(b_value)] = array_to_base64(dwi_array)
-            
-            # Update progress
-            progress = int(((i + 1) / total_steps) * 100)
-            await db.synthesis_jobs.update_one(
-                {"id": job_id},
-                {"$set": {"progress": progress, "generated_images": generated_images}}
-            )
+            generated_volumes[str(b_value)] = dwi_slices
+            # Store middle slice as the preview image
+            generated_images[str(b_value)] = dwi_slices[num_slices // 2]
         
         # Mark as completed
         await db.synthesis_jobs.update_one(
@@ -452,6 +732,8 @@ async def process_synthesis(job_id: str, b_values: List[int]):
                 "status": "completed",
                 "progress": 100,
                 "selected_b_values": b_values,
+                "generated_images": generated_images,
+                "generated_volumes": generated_volumes,
                 "completed_at": datetime.now(timezone.utc).isoformat()
             }}
         )
@@ -465,7 +747,7 @@ async def process_synthesis(job_id: str, b_values: List[int]):
 
 @api_router.post("/jobs/{job_id}/synthesize")
 async def start_synthesis(job_id: str, request: SynthesisRequest, background_tasks: BackgroundTasks):
-    """Start the DWI synthesis process"""
+    """Start the DWI synthesis process using selected GAN model"""
     job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -479,10 +761,20 @@ async def start_synthesis(job_id: str, request: SynthesisRequest, background_tas
         if bv not in valid_b_values:
             raise HTTPException(status_code=400, detail=f"Invalid b-value: {bv}")
     
-    # Start background processing
-    background_tasks.add_task(process_synthesis, job_id, request.b_values)
+    # Validate model
+    valid_models = ['cgan-v1', 'cyclegan-v2', 'ssim-cyclegan']
+    if request.model_id not in valid_models:
+        raise HTTPException(status_code=400, detail=f"Invalid model: {request.model_id}")
     
-    return {"message": "Synthesis started", "job_id": job_id}
+    # Start background processing with selected model
+    background_tasks.add_task(process_synthesis, job_id, request.b_values, request.model_id)
+    
+    return {
+        "message": "Synthesis started",
+        "job_id": job_id,
+        "model": request.model_id,
+        "b_values": request.b_values
+    }
 
 @api_router.get("/jobs/{job_id}")
 async def get_job_status(job_id: str):

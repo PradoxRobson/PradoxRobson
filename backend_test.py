@@ -67,7 +67,7 @@ class DWISynthesisAPITester:
         return success
 
     def test_get_models(self):
-        """Test getting available models"""
+        """Test getting available models and verify weights_available field"""
         success, response = self.run_test(
             "Get Models",
             "GET",
@@ -78,6 +78,12 @@ class DWISynthesisAPITester:
             print(f"   Found {len(response)} models")
             for model in response:
                 print(f"   - {model.get('name', 'Unknown')}: {model.get('id', 'No ID')}")
+                weights_available = model.get('weights_available', None)
+                if weights_available is not None:
+                    print(f"     Weights available: {weights_available}")
+                else:
+                    print(f"     ❌ Missing weights_available field")
+                    return False
         return success
 
     def test_create_job(self):
@@ -94,37 +100,44 @@ class DWISynthesisAPITester:
         return success
 
     def test_upload_demo_images(self):
-        """Test generating demo images"""
+        """Test generating demo images with 3D volume (10 slices)"""
         if not self.job_id:
             print("❌ No job ID available for demo images test")
             return False
             
         success, response = self.run_test(
-            "Upload Demo Images",
+            "Upload Demo Images (3D Volume)",
             "POST",
-            f"jobs/{self.job_id}/upload-demo",
+            f"jobs/{self.job_id}/upload-demo?num_slices=10",
             200
         )
         if success:
-            print("   Demo images generated successfully")
+            print("   Demo 3D volume generated successfully")
+            print(f"   T1 slices: {response.get('num_slices', 'N/A')}")
+            print(f"   T2 slices: {response.get('num_slices', 'N/A')}")
+            print(f"   Current slice: {response.get('current_slice', 'N/A')}")
         return success
 
     def test_start_synthesis(self):
-        """Test starting DWI synthesis"""
+        """Test starting DWI synthesis with model_id parameter"""
         if not self.job_id:
             print("❌ No job ID available for synthesis test")
             return False
             
         success, response = self.run_test(
-            "Start Synthesis",
+            "Start Synthesis with Model ID",
             "POST",
             f"jobs/{self.job_id}/synthesize",
             200,
             data={
                 "job_id": self.job_id,
-                "b_values": [0, 400, 800, 1000, 1400]
+                "b_values": [0, 400, 800, 1000, 1400],
+                "model_id": "cgan-v1"
             }
         )
+        if success:
+            print(f"   Model used: {response.get('model', 'N/A')}")
+            print(f"   B-values: {response.get('b_values', 'N/A')}")
         return success
 
     def test_get_job_status(self):
@@ -440,6 +453,77 @@ class DWISynthesisAPITester:
         print(f"   ⚠️ DICOM synthesis did not complete within {max_wait} seconds")
         return False
 
+    def test_slice_navigation(self):
+        """Test slice navigation endpoints for T1/T2 volumes"""
+        if not self.job_id:
+            print("❌ No job ID available for slice navigation test")
+            return False
+        
+        # Test T1 slice retrieval
+        success, response = self.run_test(
+            "Get T1 Slice 0",
+            "GET",
+            f"jobs/{self.job_id}/slice/t1/0",
+            200
+        )
+        if success:
+            print(f"   T1 slice 0: {response.get('slice_index', 'N/A')}/{response.get('total_slices', 'N/A')}")
+            if 'preview' in response:
+                print("   ✅ T1 slice preview generated")
+        
+        # Test T2 slice retrieval
+        success2, response2 = self.run_test(
+            "Get T2 Slice 0",
+            "GET",
+            f"jobs/{self.job_id}/slice/t2/0",
+            200
+        )
+        if success2:
+            print(f"   T2 slice 0: {response2.get('slice_index', 'N/A')}/{response2.get('total_slices', 'N/A')}")
+            if 'preview' in response2:
+                print("   ✅ T2 slice preview generated")
+        
+        # Test middle slice if volume has multiple slices
+        if response.get('total_slices', 1) > 1:
+            middle_slice = response.get('total_slices', 1) // 2
+            success3, response3 = self.run_test(
+                f"Get T1 Slice {middle_slice}",
+                "GET",
+                f"jobs/{self.job_id}/slice/t1/{middle_slice}",
+                200
+            )
+            if success3:
+                print(f"   T1 middle slice: {response3.get('slice_index', 'N/A')}/{response3.get('total_slices', 'N/A')}")
+        
+        return success and success2
+
+    def test_dwi_slice_navigation(self):
+        """Test DWI slice navigation after synthesis"""
+        if not self.job_id:
+            print("❌ No job ID available for DWI slice navigation test")
+            return False
+        
+        # Test DWI slice retrieval for different b-values
+        b_values = [0, 400, 800, 1000, 1400]
+        all_success = True
+        
+        for b_value in b_values:
+            success, response = self.run_test(
+                f"Get DWI B{b_value} Slice 0",
+                "GET",
+                f"jobs/{self.job_id}/dwi-slice/{b_value}/0",
+                200
+            )
+            if success:
+                print(f"   DWI B{b_value} slice 0: {response.get('slice_index', 'N/A')}/{response.get('total_slices', 'N/A')}")
+                if 'preview' in response:
+                    print(f"   ✅ DWI B{b_value} slice preview generated")
+            else:
+                all_success = False
+                print(f"   ❌ Failed to get DWI B{b_value} slice")
+        
+        return all_success
+
 def main():
     print("🧠 DWI Synthesis API Testing with DICOM Support")
     print("=" * 60)
@@ -449,11 +533,13 @@ def main():
     # Test sequence
     tests = [
         ("API Root", tester.test_api_root),
-        ("Get Models", tester.test_get_models),
+        ("Get Models (verify weights_available)", tester.test_get_models),
         ("Create Job", tester.test_create_job),
-        ("Upload Demo Images", tester.test_upload_demo_images),
-        ("Start Synthesis", tester.test_start_synthesis),
+        ("Upload Demo Images (3D Volume)", tester.test_upload_demo_images),
+        ("Test Slice Navigation", tester.test_slice_navigation),
+        ("Start Synthesis (with model_id)", tester.test_start_synthesis),
         ("Get Job Status (with completion wait)", tester.test_get_job_status),
+        ("Test DWI Slice Navigation", tester.test_dwi_slice_navigation),
         ("AI Explanation", tester.test_ai_explanation),
         ("List Jobs", tester.test_list_jobs),
     ]
