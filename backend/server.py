@@ -205,18 +205,56 @@ def create_placeholder_mri(width: int = 256, height: int = 256, modality: str = 
 
 def read_dicom_image(file_path: Path) -> np.ndarray:
     """
-    Reads a DICOM file and returns it as a normalized numpy array.
-    Handles windowing and converts to 8-bit grayscale.
+    Reads a DICOM file and returns it as a normalized 2D numpy array.
+    Handles various DICOM formats including multi-frame and RGB images.
     """
     try:
-        ds = pydicom.dcmread(str(file_path))
+        ds = pydicom.dcmread(str(file_path), force=True)
         
         # Get pixel array
         pixel_array = ds.pixel_array
         
+        logger.info(f"DICOM pixel array shape: {pixel_array.shape}, dtype: {pixel_array.dtype}")
+        
+        # Handle multi-dimensional arrays
+        # Shape could be: (H, W), (frames, H, W), (H, W, 3), (frames, H, W, 3), (1, 1, H, 3), etc.
+        
+        # Squeeze any singleton dimensions
+        pixel_array = np.squeeze(pixel_array)
+        
+        # Handle different array shapes
+        if pixel_array.ndim == 4:
+            # (frames, H, W, channels) or similar - take first frame and convert to grayscale
+            pixel_array = pixel_array[0]
+            if pixel_array.ndim == 3 and pixel_array.shape[-1] in [3, 4]:
+                pixel_array = np.mean(pixel_array[..., :3], axis=-1)
+            elif pixel_array.ndim == 3:
+                pixel_array = pixel_array[0]  # Take first channel/frame
+        
+        elif pixel_array.ndim == 3:
+            if pixel_array.shape[-1] in [3, 4]:
+                # (H, W, 3) or (H, W, 4) - RGB/RGBA, convert to grayscale
+                pixel_array = np.mean(pixel_array[..., :3], axis=-1)
+            elif pixel_array.shape[0] in [3, 4]:
+                # (3, H, W) - channels first, convert to grayscale
+                pixel_array = np.mean(pixel_array[:3], axis=0)
+            else:
+                # (frames, H, W) - multi-frame, take middle frame
+                mid_frame = pixel_array.shape[0] // 2
+                pixel_array = pixel_array[mid_frame]
+        
+        # Ensure 2D at this point
+        if pixel_array.ndim != 2:
+            # Last resort: flatten to 2D
+            if pixel_array.size > 0:
+                side = int(np.sqrt(pixel_array.size))
+                pixel_array = pixel_array.flatten()[:side*side].reshape(side, side)
+            else:
+                raise ValueError(f"Empty pixel array")
+        
         # Apply VOI LUT (windowing) if available
         try:
-            pixel_array = apply_voi_lut(pixel_array, ds)
+            pixel_array = apply_voi_lut(pixel_array.astype(np.float64), ds)
         except Exception:
             pass
         
@@ -226,8 +264,9 @@ def read_dicom_image(file_path: Path) -> np.ndarray:
                 pixel_array = np.max(pixel_array) - pixel_array
         
         # Normalize to 0-255
-        pixel_array = pixel_array.astype(np.float32)
+        pixel_array = pixel_array.astype(np.float64)
         pixel_min = pixel_array.min()
+        pixel_max = pixel_array.max()
         pixel_max = pixel_array.max()
         
         if pixel_max > pixel_min:
@@ -322,9 +361,39 @@ def read_dicom_series(folder_path: Path) -> tuple:
             full_ds = pydicom.dcmread(str(f), force=True)
             pixel_array = full_ds.pixel_array
             
+            logger.debug(f"Processing DICOM slice: shape={pixel_array.shape}, dtype={pixel_array.dtype}")
+            
+            # Squeeze singleton dimensions
+            pixel_array = np.squeeze(pixel_array)
+            
+            # Handle multi-dimensional arrays
+            if pixel_array.ndim == 4:
+                # (frames, H, W, channels) - take first frame
+                pixel_array = pixel_array[0]
+                if pixel_array.ndim == 3 and pixel_array.shape[-1] in [3, 4]:
+                    pixel_array = np.mean(pixel_array[..., :3], axis=-1)
+                elif pixel_array.ndim == 3:
+                    pixel_array = pixel_array[0]
+            
+            elif pixel_array.ndim == 3:
+                if pixel_array.shape[-1] in [3, 4]:
+                    # (H, W, 3/4) - RGB/RGBA
+                    pixel_array = np.mean(pixel_array[..., :3], axis=-1)
+                elif pixel_array.shape[0] in [3, 4]:
+                    # (3/4, H, W) - channels first
+                    pixel_array = np.mean(pixel_array[:3], axis=0)
+                else:
+                    # (frames, H, W) - multi-frame, take middle
+                    pixel_array = pixel_array[pixel_array.shape[0] // 2]
+            
+            # Ensure 2D
+            if pixel_array.ndim != 2:
+                logger.warning(f"Skipping file {f}: could not convert to 2D (shape: {pixel_array.shape})")
+                continue
+            
             # Apply VOI LUT
             try:
-                pixel_array = apply_voi_lut(pixel_array, full_ds)
+                pixel_array = apply_voi_lut(pixel_array.astype(np.float64), full_ds)
             except Exception:
                 pass
             
@@ -332,13 +401,6 @@ def read_dicom_series(folder_path: Path) -> tuple:
             if hasattr(full_ds, 'PhotometricInterpretation'):
                 if full_ds.PhotometricInterpretation == "MONOCHROME1":
                     pixel_array = np.max(pixel_array) - pixel_array
-            
-            # Handle RGB images - convert to grayscale
-            if len(pixel_array.shape) == 3:
-                if pixel_array.shape[2] == 3:  # RGB
-                    pixel_array = np.mean(pixel_array, axis=2)
-                elif pixel_array.shape[0] == 3:  # RGB in first dimension
-                    pixel_array = np.mean(pixel_array, axis=0)
             
             slices.append(pixel_array.astype(np.float32))
         except Exception as e:
@@ -357,7 +419,14 @@ def read_dicom_series(folder_path: Path) -> tuple:
         resized_slices = []
         for s in slices:
             if s.shape != most_common_shape:
-                img = Image.fromarray(s.astype(np.uint8))
+                # Normalize slice to 0-255 for PIL
+                s_norm = s.astype(np.float32)
+                s_min, s_max = s_norm.min(), s_norm.max()
+                if s_max > s_min:
+                    s_norm = (s_norm - s_min) / (s_max - s_min) * 255
+                s_norm = s_norm.astype(np.uint8)
+                
+                img = Image.fromarray(s_norm, mode='L')
                 img_resized = img.resize((most_common_shape[1], most_common_shape[0]), Image.Resampling.BILINEAR)
                 resized_slices.append(np.array(img_resized).astype(np.float32))
             else:
