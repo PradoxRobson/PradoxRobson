@@ -2,7 +2,7 @@
 
 ## Original Problem Statement
 Build a web application for synthetic DWI (Diffusion Weighted Imaging) generation from T1/T2 MRI sequences using deep learning (GANs). The application allows researchers and radiologists to:
-- Upload T1 and T2 MRI images
+- Upload T1 and T2 MRI DICOM images
 - Select pre-trained GAN models
 - Generate synthetic DWI images at multiple b-values (B0, B400, B800, B1000, B1400)
 - Compare original vs generated images
@@ -14,7 +14,7 @@ Build a web application for synthetic DWI (Diffusion Weighted Imaging) generatio
 3. **Clinical Educator** - Demonstrates DWI synthesis concepts to students
 
 ## Core Requirements (Static)
-- [x] Upload T1/T2 images (NIFTI or PNG format)
+- [x] Upload T1/T2 images (DICOM format - .dcm, .dicom)
 - [x] Select from multiple pre-trained GAN models
 - [x] Generate DWI images at B0, B400, B800, B1000, B1400
 - [x] Visual comparison of original vs synthetic images
@@ -25,18 +25,20 @@ Build a web application for synthetic DWI (Diffusion Weighted Imaging) generatio
 ### Backend (FastAPI)
 - `/api/models` - List available GAN models (cGAN v1, CycleGAN v2, SSIM-CycleGAN)
 - `/api/jobs/create` - Create synthesis job
-- `/api/jobs/{id}/upload-t1` & `/api/jobs/{id}/upload-t2` - Image upload
+- `/api/jobs/{id}/upload-t1` & `/api/jobs/{id}/upload-t2` - DICOM image upload with pydicom processing
 - `/api/jobs/{id}/upload-demo` - Generate demo MRI images
 - `/api/jobs/{id}/synthesize` - Start DWI synthesis (background task)
 - `/api/jobs/{id}` - Get job status and results
 - `/api/ai/explain` - GPT-5.2 powered explanations
 - `/api/datasets` - Public dataset information (IXI, HCP, OASIS)
+- **DICOM Support**: pydicom library for reading .dcm/.dicom files with VOI LUT windowing and metadata extraction
 - Simulated GAN model using mathematical diffusion attenuation formula
 
 ### Frontend (React + Shadcn UI)
 - Swiss Brutalist dark theme optimized for radiology viewing
 - Control Room grid layout with 3 panels
-- Drag-and-drop upload zones for T1/T2
+- Drag-and-drop upload zones for T1/T2 DICOM files
+- DICOM metadata display (rows, columns, series description)
 - B-value selector checkboxes
 - Model selector dropdown
 - Progress indicator during synthesis
