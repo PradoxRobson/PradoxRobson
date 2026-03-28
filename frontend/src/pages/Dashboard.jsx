@@ -45,6 +45,8 @@ export default function Dashboard() {
   const [selectedBValues, setSelectedBValues] = useState([...B_VALUES]);
   const [t1Preview, setT1Preview] = useState(null);
   const [t2Preview, setT2Preview] = useState(null);
+  const [t1Metadata, setT1Metadata] = useState(null);
+  const [t2Metadata, setT2Metadata] = useState(null);
   const [generatedImages, setGeneratedImages] = useState({});
   const [activeBValue, setActiveBValue] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -125,17 +127,30 @@ export default function Dashboard() {
     formData.append('file', file);
 
     try {
-      await axios.post(`${API}/jobs/${currentJobId}/upload-${type}`, formData, {
+      const response = await axios.post(`${API}/jobs/${currentJobId}/upload-${type}`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
-      toast.success(`Imagem ${type.toUpperCase()} carregada`);
       
-      // Refresh job status to get preview
-      const response = await axios.get(`${API}/jobs/${currentJobId}`);
-      if (response.data.t1_preview) setT1Preview(response.data.t1_preview);
-      if (response.data.t2_preview) setT2Preview(response.data.t2_preview);
+      // Handle DICOM preview and metadata
+      if (response.data.preview) {
+        if (type === 't1') {
+          setT1Preview(response.data.preview);
+          setT1Metadata(response.data.metadata);
+        } else {
+          setT2Preview(response.data.preview);
+          setT2Metadata(response.data.metadata);
+        }
+        toast.success(`DICOM ${type.toUpperCase()} carregado com sucesso`);
+      } else {
+        // Refresh job status to get preview for non-DICOM files
+        const jobResponse = await axios.get(`${API}/jobs/${currentJobId}`);
+        if (jobResponse.data.t1_preview) setT1Preview(jobResponse.data.t1_preview);
+        if (jobResponse.data.t2_preview) setT2Preview(jobResponse.data.t2_preview);
+        toast.success(`Imagem ${type.toUpperCase()} carregada`);
+      }
     } catch (error) {
-      toast.error(`Falha ao carregar ${type.toUpperCase()}`);
+      const errorMsg = error.response?.data?.detail || `Falha ao carregar ${type.toUpperCase()}`;
+      toast.error(errorMsg);
     }
   };
 
@@ -312,7 +327,7 @@ export default function Dashboard() {
                       id="t1-input"
                       type="file" 
                       className="hidden" 
-                      accept=".nii,.nii.gz,.png,.jpg,.jpeg"
+                      accept=".dcm,.dicom,.nii,.nii.gz,.png,.jpg,.jpeg"
                       onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't1')}
                     />
                     {t1Preview ? (
@@ -325,12 +340,17 @@ export default function Dashboard() {
                         <span className="absolute top-1 left-1 bg-[#F5D000] text-black text-xs font-mono px-2 py-0.5">
                           T1
                         </span>
+                        {t1Metadata && (
+                          <span className="absolute bottom-1 left-1 bg-black/80 text-[#00E5FF] text-[10px] font-mono px-1">
+                            DICOM {t1Metadata.rows}x{t1Metadata.columns}
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <div className="py-4">
                         <Upload size={24} className="mx-auto mb-2 text-gray-500" />
-                        <p className="text-sm text-gray-400">T1 Image</p>
-                        <p className="text-xs text-gray-600 mt-1">NIFTI ou PNG</p>
+                        <p className="text-sm text-gray-400">T1 DICOM</p>
+                        <p className="text-xs text-gray-600 mt-1">.dcm, .dicom</p>
                       </div>
                     )}
                   </div>
@@ -347,7 +367,7 @@ export default function Dashboard() {
                       id="t2-input"
                       type="file" 
                       className="hidden" 
-                      accept=".nii,.nii.gz,.png,.jpg,.jpeg"
+                      accept=".dcm,.dicom,.nii,.nii.gz,.png,.jpg,.jpeg"
                       onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't2')}
                     />
                     {t2Preview ? (
@@ -360,15 +380,37 @@ export default function Dashboard() {
                         <span className="absolute top-1 left-1 bg-[#00E5FF] text-black text-xs font-mono px-2 py-0.5">
                           T2
                         </span>
+                        {t2Metadata && (
+                          <span className="absolute bottom-1 left-1 bg-black/80 text-[#00E5FF] text-[10px] font-mono px-1">
+                            DICOM {t2Metadata.rows}x{t2Metadata.columns}
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <div className="py-4">
                         <Upload size={24} className="mx-auto mb-2 text-gray-500" />
-                        <p className="text-sm text-gray-400">T2 Image</p>
-                        <p className="text-xs text-gray-600 mt-1">NIFTI ou PNG</p>
+                        <p className="text-sm text-gray-400">T2 DICOM</p>
+                        <p className="text-xs text-gray-600 mt-1">.dcm, .dicom</p>
                       </div>
                     )}
                   </div>
+
+                  {/* DICOM Metadata Display */}
+                  {(t1Metadata || t2Metadata) && (
+                    <div className="mb-3 p-3 border border-[#262626] bg-[#111111]">
+                      <h4 className="text-xs font-mono text-gray-500 mb-2">DICOM INFO</h4>
+                      {t1Metadata && (
+                        <div className="text-xs font-mono text-gray-400 mb-1">
+                          <span className="text-[#F5D000]">T1:</span> {t1Metadata.series_description || 'N/A'} | {t1Metadata.rows}x{t1Metadata.columns}
+                        </div>
+                      )}
+                      {t2Metadata && (
+                        <div className="text-xs font-mono text-gray-400">
+                          <span className="text-[#00E5FF]">T2:</span> {t2Metadata.series_description || 'N/A'} | {t2Metadata.rows}x{t2Metadata.columns}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <Button 
                     data-testid="demo-images-btn"

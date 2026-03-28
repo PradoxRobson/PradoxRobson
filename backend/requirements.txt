@@ -83,6 +83,7 @@ pycodestyle==2.14.0
 pycparser==3.0
 pydantic==2.12.5
 pydantic_core==2.41.5
+pydicom==3.0.2
 pyflakes==3.4.0
 Pygments==2.19.2
 PyJWT==2.12.1

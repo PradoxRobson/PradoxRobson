@@ -16,6 +16,8 @@ import numpy as np
 from PIL import Image
 import asyncio
 import aiofiles
+import pydicom
+from pydicom.pixel_data_handlers.util import apply_voi_lut
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -147,6 +149,68 @@ def create_placeholder_mri(width: int = 256, height: int = 256, modality: str = 
     
     return (base * 255).astype(np.uint8)
 
+def read_dicom_image(file_path: Path) -> np.ndarray:
+    """
+    Reads a DICOM file and returns it as a normalized numpy array.
+    Handles windowing and converts to 8-bit grayscale.
+    """
+    try:
+        ds = pydicom.dcmread(str(file_path))
+        
+        # Get pixel array
+        pixel_array = ds.pixel_array
+        
+        # Apply VOI LUT (windowing) if available
+        try:
+            pixel_array = apply_voi_lut(pixel_array, ds)
+        except Exception:
+            pass
+        
+        # Handle photometric interpretation
+        if hasattr(ds, 'PhotometricInterpretation'):
+            if ds.PhotometricInterpretation == "MONOCHROME1":
+                pixel_array = np.max(pixel_array) - pixel_array
+        
+        # Normalize to 0-255
+        pixel_array = pixel_array.astype(np.float32)
+        pixel_min = pixel_array.min()
+        pixel_max = pixel_array.max()
+        
+        if pixel_max > pixel_min:
+            pixel_array = (pixel_array - pixel_min) / (pixel_max - pixel_min) * 255
+        else:
+            pixel_array = np.zeros_like(pixel_array)
+        
+        return pixel_array.astype(np.uint8)
+        
+    except Exception as e:
+        logger.error(f"Error reading DICOM file: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Invalid DICOM file: {str(e)}")
+
+def get_dicom_metadata(file_path: Path) -> Dict[str, Any]:
+    """Extract relevant metadata from DICOM file"""
+    try:
+        ds = pydicom.dcmread(str(file_path))
+        metadata = {
+            "patient_id": getattr(ds, 'PatientID', 'Unknown'),
+            "study_date": getattr(ds, 'StudyDate', 'Unknown'),
+            "modality": getattr(ds, 'Modality', 'Unknown'),
+            "series_description": getattr(ds, 'SeriesDescription', 'Unknown'),
+            "rows": getattr(ds, 'Rows', 0),
+            "columns": getattr(ds, 'Columns', 0),
+            "slice_thickness": float(getattr(ds, 'SliceThickness', 0)) if hasattr(ds, 'SliceThickness') else None,
+            "pixel_spacing": list(ds.PixelSpacing) if hasattr(ds, 'PixelSpacing') else None,
+        }
+        return metadata
+    except Exception as e:
+        logger.error(f"Error extracting DICOM metadata: {str(e)}")
+        return {}
+
+def is_dicom_file(filename: str) -> bool:
+    """Check if file is a DICOM file based on extension"""
+    lower = filename.lower()
+    return lower.endswith('.dcm') or lower.endswith('.dicom') or '.' not in lower.split('/')[-1]
+
 # ===================== ROUTES =====================
 
 @api_router.get("/")
@@ -198,7 +262,7 @@ async def create_synthesis_job():
 
 @api_router.post("/jobs/{job_id}/upload-t1")
 async def upload_t1_image(job_id: str, file: UploadFile = File(...)):
-    """Upload T1 image for synthesis"""
+    """Upload T1 DICOM image for synthesis"""
     job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -211,17 +275,45 @@ async def upload_t1_image(job_id: str, file: UploadFile = File(...)):
         content = await file.read()
         await f.write(content)
     
+    # Process DICOM and create preview
+    preview_data = None
+    metadata = None
+    
+    if is_dicom_file(file.filename):
+        try:
+            # Read DICOM and convert to PNG for preview
+            pixel_array = read_dicom_image(filepath)
+            preview_data = array_to_base64(pixel_array)
+            metadata = get_dicom_metadata(filepath)
+            
+            # Save as PNG for processing
+            png_filename = f"{job_id}_t1_processed.png"
+            Image.fromarray(pixel_array).save(UPLOADS_DIR / png_filename)
+            filename = png_filename
+        except Exception as e:
+            logger.error(f"DICOM processing error: {str(e)}")
+            raise HTTPException(status_code=400, detail=f"Error processing DICOM: {str(e)}")
+    
     # Update job
     await db.synthesis_jobs.update_one(
         {"id": job_id},
-        {"$set": {"t1_filename": filename}}
+        {"$set": {
+            "t1_filename": filename,
+            "t1_metadata": metadata
+        }}
     )
     
-    return {"message": "T1 image uploaded", "filename": filename}
+    response = {"message": "T1 DICOM image uploaded", "filename": filename}
+    if preview_data:
+        response["preview"] = preview_data
+    if metadata:
+        response["metadata"] = metadata
+    
+    return response
 
 @api_router.post("/jobs/{job_id}/upload-t2")
 async def upload_t2_image(job_id: str, file: UploadFile = File(...)):
-    """Upload T2 image for synthesis"""
+    """Upload T2 DICOM image for synthesis"""
     job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -233,12 +325,40 @@ async def upload_t2_image(job_id: str, file: UploadFile = File(...)):
         content = await file.read()
         await f.write(content)
     
+    # Process DICOM and create preview
+    preview_data = None
+    metadata = None
+    
+    if is_dicom_file(file.filename):
+        try:
+            # Read DICOM and convert to PNG for preview
+            pixel_array = read_dicom_image(filepath)
+            preview_data = array_to_base64(pixel_array)
+            metadata = get_dicom_metadata(filepath)
+            
+            # Save as PNG for processing
+            png_filename = f"{job_id}_t2_processed.png"
+            Image.fromarray(pixel_array).save(UPLOADS_DIR / png_filename)
+            filename = png_filename
+        except Exception as e:
+            logger.error(f"DICOM processing error: {str(e)}")
+            raise HTTPException(status_code=400, detail=f"Error processing DICOM: {str(e)}")
+    
     await db.synthesis_jobs.update_one(
         {"id": job_id},
-        {"$set": {"t2_filename": filename}}
+        {"$set": {
+            "t2_filename": filename,
+            "t2_metadata": metadata
+        }}
     )
     
-    return {"message": "T2 image uploaded", "filename": filename}
+    response = {"message": "T2 DICOM image uploaded", "filename": filename}
+    if preview_data:
+        response["preview"] = preview_data
+    if metadata:
+        response["metadata"] = metadata
+    
+    return response
 
 @api_router.post("/jobs/{job_id}/upload-demo")
 async def upload_demo_images(job_id: str):
