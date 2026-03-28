@@ -871,7 +871,19 @@ async def get_job_status(job_id: str):
 @api_router.get("/jobs")
 async def list_jobs():
     """List all synthesis jobs"""
-    jobs = await db.synthesis_jobs.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    # Optimized projection - only fetch necessary fields for list view
+    projection = {
+        "_id": 0,
+        "id": 1,
+        "status": 1,
+        "created_at": 1,
+        "progress": 1,
+        "t1_slices": 1,
+        "t2_slices": 1,
+        "selected_b_values": 1,
+        "selected_model": 1
+    }
+    jobs = await db.synthesis_jobs.find({}, projection).sort("created_at", -1).to_list(100)
     return jobs
 
 @api_router.post("/ai/explain")
@@ -1273,7 +1285,18 @@ async def get_training_status(job_id: str):
 @api_router.get("/training")
 async def list_training_jobs():
     """List all training jobs"""
-    jobs = await db.training_jobs.find({}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    # Optimized projection for training jobs list
+    projection = {
+        "_id": 0,
+        "job_id": 1,
+        "model_id": 1,
+        "epochs": 1,
+        "current_epoch": 1,
+        "progress": 1,
+        "status": 1,
+        "created_at": 1
+    }
+    jobs = await db.training_jobs.find({}, projection).sort("created_at", -1).to_list(50)
     return jobs
 
 # Include router and middleware

@@ -7,11 +7,11 @@ Stejskal-Tanner equation: S(b) = S(0) * exp(-b * ADC)
 Rearranging: ADC = -ln(S(b)/S(0)) / b
 
 For multiple b-values, uses linear regression on ln(S) vs b.
+Uses numpy-only implementation for lightweight deployment.
 """
 
 import numpy as np
 from typing import Dict, List, Tuple, Optional
-from scipy import ndimage
 import logging
 
 logger = logging.getLogger(__name__)
