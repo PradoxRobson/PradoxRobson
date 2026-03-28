@@ -1,0 +1,741 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { toast } from 'sonner';
+import axios from 'axios';
+import {
+  Brain,
+  Upload,
+  Play,
+  Download,
+  Info,
+  Sparkle,
+  CircleNotch,
+  CaretLeft,
+  CaretRight,
+  CheckCircle,
+  Warning,
+  X
+} from '@phosphor-icons/react';
+import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+
+const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
+
+const B_VALUES = [0, 400, 800, 1000, 1400];
+
+export default function Dashboard() {
+  const [jobId, setJobId] = useState(null);
+  const [jobStatus, setJobStatus] = useState(null);
+  const [models, setModels] = useState([]);
+  const [selectedModel, setSelectedModel] = useState('cgan-v1');
+  const [selectedBValues, setSelectedBValues] = useState([...B_VALUES]);
+  const [t1Preview, setT1Preview] = useState(null);
+  const [t2Preview, setT2Preview] = useState(null);
+  const [generatedImages, setGeneratedImages] = useState({});
+  const [activeBValue, setActiveBValue] = useState(0);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [aiExplanation, setAiExplanation] = useState('');
+  const [isLoadingAI, setIsLoadingAI] = useState(false);
+  const [showComparison, setShowComparison] = useState(false);
+  const [comparisonPosition, setComparisonPosition] = useState(50);
+
+  // Fetch available models
+  useEffect(() => {
+    const fetchModels = async () => {
+      try {
+        const response = await axios.get(`${API}/models`);
+        setModels(response.data);
+      } catch (error) {
+        console.error('Failed to fetch models:', error);
+      }
+    };
+    fetchModels();
+  }, []);
+
+  // Poll job status when processing
+  useEffect(() => {
+    let interval;
+    if (jobId && isProcessing) {
+      interval = setInterval(async () => {
+        try {
+          const response = await axios.get(`${API}/jobs/${jobId}`);
+          const job = response.data;
+          setJobStatus(job);
+          setProgress(job.progress || 0);
+          
+          if (job.t1_preview) setT1Preview(job.t1_preview);
+          if (job.t2_preview) setT2Preview(job.t2_preview);
+          if (job.generated_images) {
+            setGeneratedImages(job.generated_images);
+          }
+          
+          if (job.status === 'completed') {
+            setIsProcessing(false);
+            toast.success('Síntese DWI concluída!');
+          } else if (job.status === 'failed') {
+            setIsProcessing(false);
+            toast.error(`Erro: ${job.error_message || 'Falha desconhecida'}`);
+          }
+        } catch (error) {
+          console.error('Failed to fetch job status:', error);
+        }
+      }, 1000);
+    }
+    return () => clearInterval(interval);
+  }, [jobId, isProcessing]);
+
+  const createJob = async () => {
+    try {
+      const response = await axios.post(`${API}/jobs/create`);
+      setJobId(response.data.job_id);
+      setJobStatus({ status: 'pending' });
+      setGeneratedImages({});
+      setT1Preview(null);
+      setT2Preview(null);
+      setProgress(0);
+      return response.data.job_id;
+    } catch (error) {
+      toast.error('Falha ao criar job');
+      throw error;
+    }
+  };
+
+  const handleFileUpload = async (file, type) => {
+    let currentJobId = jobId;
+    if (!currentJobId) {
+      currentJobId = await createJob();
+    }
+
+    const formData = new FormData();
+    formData.append('file', file);
+
+    try {
+      await axios.post(`${API}/jobs/${currentJobId}/upload-${type}`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      toast.success(`Imagem ${type.toUpperCase()} carregada`);
+      
+      // Refresh job status to get preview
+      const response = await axios.get(`${API}/jobs/${currentJobId}`);
+      if (response.data.t1_preview) setT1Preview(response.data.t1_preview);
+      if (response.data.t2_preview) setT2Preview(response.data.t2_preview);
+    } catch (error) {
+      toast.error(`Falha ao carregar ${type.toUpperCase()}`);
+    }
+  };
+
+  const handleDemoImages = async () => {
+    let currentJobId = jobId;
+    if (!currentJobId) {
+      currentJobId = await createJob();
+    }
+
+    try {
+      const response = await axios.post(`${API}/jobs/${currentJobId}/upload-demo`);
+      setT1Preview(response.data.t1_preview);
+      setT2Preview(response.data.t2_preview);
+      toast.success('Imagens demo geradas');
+    } catch (error) {
+      toast.error('Falha ao gerar imagens demo');
+    }
+  };
+
+  const startSynthesis = async () => {
+    if (!jobId || !t1Preview || !t2Preview) {
+      toast.error('Carregue imagens T1 e T2 primeiro');
+      return;
+    }
+
+    if (selectedBValues.length === 0) {
+      toast.error('Selecione pelo menos um b-value');
+      return;
+    }
+
+    try {
+      setIsProcessing(true);
+      setProgress(0);
+      await axios.post(`${API}/jobs/${jobId}/synthesize`, {
+        job_id: jobId,
+        b_values: selectedBValues
+      });
+      toast.info('Processamento iniciado...');
+    } catch (error) {
+      setIsProcessing(false);
+      toast.error('Falha ao iniciar síntese');
+    }
+  };
+
+  const toggleBValue = (bValue) => {
+    setSelectedBValues(prev => 
+      prev.includes(bValue) 
+        ? prev.filter(v => v !== bValue)
+        : [...prev, bValue].sort((a, b) => a - b)
+    );
+  };
+
+  const getAIExplanation = async () => {
+    if (!jobId) return;
+    
+    setIsLoadingAI(true);
+    try {
+      const response = await axios.post(`${API}/ai/explain`, {
+        job_id: jobId
+      });
+      setAiExplanation(response.data.explanation);
+    } catch (error) {
+      toast.error('Falha ao obter explicação AI');
+    } finally {
+      setIsLoadingAI(false);
+    }
+  };
+
+  const downloadImage = (bValue) => {
+    const imageData = generatedImages[bValue];
+    if (!imageData) return;
+
+    const link = document.createElement('a');
+    link.href = `data:image/png;base64,${imageData}`;
+    link.download = `dwi_b${bValue}.png`;
+    link.click();
+  };
+
+  const handleDrop = useCallback((e, type) => {
+    e.preventDefault();
+    const file = e.dataTransfer.files[0];
+    if (file) {
+      handleFileUpload(file, type);
+    }
+  }, [jobId]);
+
+  return (
+    <TooltipProvider>
+      <div className="min-h-screen bg-[#050505]">
+        {/* Header */}
+        <header className="app-header h-16 flex items-center justify-between px-6">
+          <div className="flex items-center gap-4">
+            <Brain size={32} weight="bold" className="text-[#F5D000]" />
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-white font-['Chivo']">
+                DWI SYNTHESIS
+              </h1>
+              <p className="text-xs font-mono text-gray-500 tracking-wider">
+                T1/T2 → DIFFUSION WEIGHTED IMAGING
+              </p>
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-4">
+            <Select value={selectedModel} onValueChange={setSelectedModel}>
+              <SelectTrigger 
+                data-testid="model-selector" 
+                className="w-[200px] bg-transparent border-[#262626] text-white font-mono text-sm rounded-none"
+              >
+                <SelectValue placeholder="Selecionar modelo" />
+              </SelectTrigger>
+              <SelectContent className="bg-[#111111] border-[#262626] rounded-none">
+                {models.map(model => (
+                  <SelectItem 
+                    key={model.id} 
+                    value={model.id}
+                    className="text-white font-mono text-sm focus:bg-[#262626] focus:text-white rounded-none"
+                  >
+                    {model.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button 
+                  data-testid="info-button"
+                  variant="ghost" 
+                  size="icon"
+                  className="text-gray-400 hover:text-white hover:bg-[#1a1a1a] rounded-none"
+                >
+                  <Info size={20} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent className="bg-[#111111] border-[#262626] rounded-none p-4 max-w-xs">
+                <p className="text-sm text-gray-300">
+                  Gera imagens DWI sintéticas a partir de T1/T2 usando redes adversariais condicionais (GANs).
+                </p>
+              </TooltipContent>
+            </Tooltip>
+          </div>
+        </header>
+
+        {/* Progress bar */}
+        {isProcessing && (
+          <div className="h-1 bg-[#111111] relative overflow-hidden">
+            <div 
+              className="progress-bar absolute left-0 top-0 h-full"
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+        )}
+
+        {/* Main Grid */}
+        <main className="main-grid">
+          {/* Left Panel - Upload & Controls */}
+          <aside className="left-panel bg-[#0a0a0a] p-4">
+            <ScrollArea className="h-full">
+              <div className="space-y-6">
+                {/* Upload Section */}
+                <section>
+                  <h3 className="tech-label mb-3">ENTRADA</h3>
+                  
+                  {/* T1 Upload */}
+                  <div 
+                    data-testid="t1-upload-zone"
+                    className={`dropzone mb-3 ${t1Preview ? 'border-green-500/50' : ''}`}
+                    onDrop={(e) => handleDrop(e, 't1')}
+                    onDragOver={(e) => e.preventDefault()}
+                    onClick={() => document.getElementById('t1-input').click()}
+                  >
+                    <input 
+                      id="t1-input"
+                      type="file" 
+                      className="hidden" 
+                      accept=".nii,.nii.gz,.png,.jpg,.jpeg"
+                      onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't1')}
+                    />
+                    {t1Preview ? (
+                      <div className="relative">
+                        <img 
+                          src={`data:image/png;base64,${t1Preview}`} 
+                          alt="T1" 
+                          className="w-full h-32 object-contain mri-image"
+                        />
+                        <span className="absolute top-1 left-1 bg-[#F5D000] text-black text-xs font-mono px-2 py-0.5">
+                          T1
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="py-4">
+                        <Upload size={24} className="mx-auto mb-2 text-gray-500" />
+                        <p className="text-sm text-gray-400">T1 Image</p>
+                        <p className="text-xs text-gray-600 mt-1">NIFTI ou PNG</p>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* T2 Upload */}
+                  <div 
+                    data-testid="t2-upload-zone"
+                    className={`dropzone mb-3 ${t2Preview ? 'border-green-500/50' : ''}`}
+                    onDrop={(e) => handleDrop(e, 't2')}
+                    onDragOver={(e) => e.preventDefault()}
+                    onClick={() => document.getElementById('t2-input').click()}
+                  >
+                    <input 
+                      id="t2-input"
+                      type="file" 
+                      className="hidden" 
+                      accept=".nii,.nii.gz,.png,.jpg,.jpeg"
+                      onChange={(e) => e.target.files[0] && handleFileUpload(e.target.files[0], 't2')}
+                    />
+                    {t2Preview ? (
+                      <div className="relative">
+                        <img 
+                          src={`data:image/png;base64,${t2Preview}`} 
+                          alt="T2" 
+                          className="w-full h-32 object-contain mri-image"
+                        />
+                        <span className="absolute top-1 left-1 bg-[#00E5FF] text-black text-xs font-mono px-2 py-0.5">
+                          T2
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="py-4">
+                        <Upload size={24} className="mx-auto mb-2 text-gray-500" />
+                        <p className="text-sm text-gray-400">T2 Image</p>
+                        <p className="text-xs text-gray-600 mt-1">NIFTI ou PNG</p>
+                      </div>
+                    )}
+                  </div>
+
+                  <Button 
+                    data-testid="demo-images-btn"
+                    variant="outline" 
+                    className="w-full btn-secondary text-xs"
+                    onClick={handleDemoImages}
+                  >
+                    USAR IMAGENS DEMO
+                  </Button>
+                </section>
+
+                {/* B-Value Selection */}
+                <section>
+                  <h3 className="tech-label mb-3">B-VALUES</h3>
+                  <div className="space-y-2">
+                    {B_VALUES.map(bValue => (
+                      <label 
+                        key={bValue}
+                        className="flex items-center gap-3 p-3 border border-[#262626] cursor-pointer hover:border-[#F5D000] transition-colors"
+                      >
+                        <input 
+                          type="checkbox"
+                          data-testid={`b-value-${bValue}`}
+                          checked={selectedBValues.includes(bValue)}
+                          onChange={() => toggleBValue(bValue)}
+                          className="accent-[#F5D000] w-4 h-4"
+                        />
+                        <span className="font-mono text-sm text-white">
+                          B{bValue}
+                        </span>
+                        <span className="text-xs text-gray-500 ml-auto">
+                          {bValue === 0 ? 'Baseline' : `${bValue} s/mm²`}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Generate Button */}
+                <Button 
+                  data-testid="start-synthesis-btn"
+                  className="w-full btn-primary"
+                  onClick={startSynthesis}
+                  disabled={isProcessing || !t1Preview || !t2Preview}
+                >
+                  {isProcessing ? (
+                    <>
+                      <CircleNotch size={20} className="animate-spin mr-2" />
+                      PROCESSANDO {progress}%
+                    </>
+                  ) : (
+                    <>
+                      <Play size={20} weight="fill" className="mr-2" />
+                      INICIAR SÍNTESE
+                    </>
+                  )}
+                </Button>
+
+                {/* Status */}
+                {jobStatus && (
+                  <div className="p-3 border border-[#262626] bg-[#111111]">
+                    <div className="flex items-center gap-2 mb-2">
+                      {jobStatus.status === 'completed' && (
+                        <CheckCircle size={16} className="text-green-500" />
+                      )}
+                      {jobStatus.status === 'processing' && (
+                        <CircleNotch size={16} className="text-[#00E5FF] animate-spin" />
+                      )}
+                      {jobStatus.status === 'failed' && (
+                        <Warning size={16} className="text-red-500" />
+                      )}
+                      <span className="font-mono text-xs text-gray-400 uppercase">
+                        {jobStatus.status}
+                      </span>
+                    </div>
+                    {isProcessing && (
+                      <Progress value={progress} className="h-1 bg-[#262626]" />
+                    )}
+                  </div>
+                )}
+              </div>
+            </ScrollArea>
+          </aside>
+
+          {/* Center - Image Viewer */}
+          <section className="bg-black relative flex flex-col">
+            {/* B-Value Tabs */}
+            {Object.keys(generatedImages).length > 0 && (
+              <div className="b-value-selector border-b border-[#262626]">
+                {selectedBValues.map(bValue => (
+                  <button
+                    key={bValue}
+                    data-testid={`view-b${bValue}`}
+                    className={`b-value-item ${activeBValue === bValue ? 'active' : ''}`}
+                    onClick={() => setActiveBValue(bValue)}
+                  >
+                    B{bValue}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Image Display */}
+            <div className="flex-1 image-viewer p-4">
+              {generatedImages[activeBValue] ? (
+                <div className="relative w-full h-full flex items-center justify-center">
+                  {showComparison && t2Preview ? (
+                    <div className="image-compare-container">
+                      <img 
+                        src={`data:image/png;base64,${t2Preview}`}
+                        alt="T2 Original"
+                        className="absolute inset-0 w-full h-full object-contain mri-image"
+                      />
+                      <div 
+                        className="absolute inset-0 overflow-hidden"
+                        style={{ width: `${comparisonPosition}%` }}
+                      >
+                        <img 
+                          src={`data:image/png;base64,${generatedImages[activeBValue]}`}
+                          alt={`DWI B${activeBValue}`}
+                          className="w-full h-full object-contain mri-image"
+                          style={{ width: `${100 / (comparisonPosition / 100)}%` }}
+                        />
+                      </div>
+                      <div 
+                        className="image-compare-slider"
+                        style={{ left: `${comparisonPosition}%` }}
+                      >
+                        <div className="image-compare-handle">
+                          <CaretLeft size={14} className="text-black" />
+                          <CaretRight size={14} className="text-black" />
+                        </div>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        value={comparisonPosition}
+                        onChange={(e) => setComparisonPosition(Number(e.target.value))}
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize"
+                      />
+                      <div className="absolute bottom-4 left-4 bg-black/80 px-2 py-1">
+                        <span className="font-mono text-xs text-[#00E5FF]">T2 ORIGINAL</span>
+                      </div>
+                      <div className="absolute bottom-4 right-4 bg-black/80 px-2 py-1">
+                        <span className="font-mono text-xs text-[#F5D000]">DWI B{activeBValue}</span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-center">
+                      <img 
+                        src={`data:image/png;base64,${generatedImages[activeBValue]}`}
+                        alt={`DWI B${activeBValue}`}
+                        className="max-w-full max-h-[70vh] object-contain mri-image mx-auto"
+                      />
+                      <div className="mt-4 flex items-center justify-center gap-4">
+                        <span className="font-mono text-lg text-[#F5D000]">
+                          DWI B{activeBValue}
+                        </span>
+                        <span className="text-xs text-gray-500">
+                          {activeBValue === 0 ? 'Baseline (sem difusão)' : `${activeBValue} s/mm²`}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center h-full text-center">
+                  <Brain size={64} weight="thin" className="text-gray-700 mb-4" />
+                  <p className="text-gray-500 font-mono text-sm">
+                    {t1Preview && t2Preview 
+                      ? 'Pronto para síntese. Clique em "Iniciar Síntese".'
+                      : 'Carregue imagens T1 e T2 para começar.'}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Bottom Controls */}
+            {Object.keys(generatedImages).length > 0 && (
+              <div className="p-4 border-t border-[#262626] flex items-center justify-between">
+                <Button
+                  data-testid="toggle-comparison"
+                  variant="outline"
+                  className="btn-secondary text-xs"
+                  onClick={() => setShowComparison(!showComparison)}
+                >
+                  {showComparison ? 'VISTA SIMPLES' : 'COMPARAR COM T2'}
+                </Button>
+                
+                <Button
+                  data-testid="download-current"
+                  variant="outline"
+                  className="btn-secondary text-xs"
+                  onClick={() => downloadImage(activeBValue)}
+                >
+                  <Download size={16} className="mr-2" />
+                  DOWNLOAD B{activeBValue}
+                </Button>
+              </div>
+            )}
+          </section>
+
+          {/* Right Panel - AI Explanation */}
+          <aside className="right-panel bg-[#0a0a0a] p-4">
+            <ScrollArea className="h-full">
+              <div className="space-y-6">
+                <section>
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="tech-label">AI INSIGHTS</h3>
+                    <Sparkle size={16} className="text-[#00E5FF]" />
+                  </div>
+                  
+                  <Button
+                    data-testid="get-ai-explanation"
+                    variant="outline"
+                    className="w-full btn-secondary text-xs mb-4"
+                    onClick={getAIExplanation}
+                    disabled={isLoadingAI || !jobId}
+                  >
+                    {isLoadingAI ? (
+                      <>
+                        <CircleNotch size={16} className="animate-spin mr-2" />
+                        ANALISANDO...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkle size={16} className="mr-2" />
+                        EXPLICAR RESULTADOS
+                      </>
+                    )}
+                  </Button>
+
+                  {aiExplanation && (
+                    <div className="p-4 border border-[#262626] bg-[#111111]">
+                      <p className="terminal-text whitespace-pre-wrap">
+                        {aiExplanation}
+                      </p>
+                    </div>
+                  )}
+                </section>
+
+                {/* Model Info */}
+                <section>
+                  <h3 className="tech-label mb-3">MODELO ATIVO</h3>
+                  {models.find(m => m.id === selectedModel) && (
+                    <div className="p-4 border border-[#262626] bg-[#111111] space-y-3">
+                      <h4 className="font-bold text-white text-sm">
+                        {models.find(m => m.id === selectedModel)?.name}
+                      </h4>
+                      <p className="text-xs text-gray-400">
+                        {models.find(m => m.id === selectedModel)?.description}
+                      </p>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs">
+                          <span className="text-gray-500">Arquitetura</span>
+                          <span className="font-mono text-[#00E5FF]">
+                            {models.find(m => m.id === selectedModel)?.architecture}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-xs">
+                          <span className="text-gray-500">Dataset</span>
+                          <span className="font-mono text-gray-300">
+                            {models.find(m => m.id === selectedModel)?.trained_on}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                {/* Technical Info */}
+                <section>
+                  <h3 className="tech-label mb-3">SOBRE DWI</h3>
+                  <div className="p-4 border border-[#262626] bg-[#111111]">
+                    <Tabs defaultValue="b-values" className="w-full">
+                      <TabsList className="w-full bg-transparent border-b border-[#262626] rounded-none p-0 h-auto">
+                        <TabsTrigger 
+                          value="b-values" 
+                          className="rounded-none border-b-2 border-transparent data-[state=active]:border-[#F5D000] data-[state=active]:bg-transparent px-3 py-2 text-xs"
+                        >
+                          B-VALUES
+                        </TabsTrigger>
+                        <TabsTrigger 
+                          value="adc"
+                          className="rounded-none border-b-2 border-transparent data-[state=active]:border-[#F5D000] data-[state=active]:bg-transparent px-3 py-2 text-xs"
+                        >
+                          ADC
+                        </TabsTrigger>
+                        <TabsTrigger 
+                          value="clinical"
+                          className="rounded-none border-b-2 border-transparent data-[state=active]:border-[#F5D000] data-[state=active]:bg-transparent px-3 py-2 text-xs"
+                        >
+                          CLÍNICO
+                        </TabsTrigger>
+                      </TabsList>
+                      <TabsContent value="b-values" className="mt-4">
+                        <div className="terminal-text space-y-2">
+                          <p><span className="highlight">B0</span> — Sem ponderação de difusão</p>
+                          <p><span className="highlight">B400</span> — Difusão leve</p>
+                          <p><span className="highlight">B800</span> — Difusão moderada</p>
+                          <p><span className="highlight">B1000</span> — Padrão clínico</p>
+                          <p><span className="highlight">B1400</span> — Alta sensibilidade</p>
+                        </div>
+                      </TabsContent>
+                      <TabsContent value="adc" className="mt-4">
+                        <p className="terminal-text">
+                          O <span className="highlight">ADC</span> (Coeficiente de Difusão Aparente) 
+                          quantifica a mobilidade molecular da água. Valores baixos indicam 
+                          restrição de difusão, comum em tumores e AVCs agudos.
+                        </p>
+                      </TabsContent>
+                      <TabsContent value="clinical" className="mt-4">
+                        <p className="terminal-text">
+                          <span className="warning">Aviso:</span> Imagens sintéticas são para 
+                          pesquisa. Validação clínica necessária antes de uso diagnóstico.
+                        </p>
+                      </TabsContent>
+                    </Tabs>
+                  </div>
+                </section>
+
+                {/* Generated Images List */}
+                {Object.keys(generatedImages).length > 0 && (
+                  <section>
+                    <h3 className="tech-label mb-3">IMAGENS GERADAS</h3>
+                    <div className="space-y-2">
+                      {Object.keys(generatedImages).sort((a, b) => Number(a) - Number(b)).map(bValue => (
+                        <div 
+                          key={bValue}
+                          className="flex items-center gap-3 p-3 border border-[#262626] hover:border-[#F5D000] cursor-pointer transition-colors"
+                          onClick={() => {
+                            setActiveBValue(Number(bValue));
+                          }}
+                        >
+                          <img 
+                            src={`data:image/png;base64,${generatedImages[bValue]}`}
+                            alt={`B${bValue}`}
+                            className="w-12 h-12 object-cover mri-image"
+                          />
+                          <div className="flex-1">
+                            <span className="font-mono text-sm text-white">B{bValue}</span>
+                            <p className="text-xs text-gray-500">
+                              {bValue === '0' ? 'Baseline' : `${bValue} s/mm²`}
+                            </p>
+                          </div>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-8 w-8 text-gray-400 hover:text-white"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              downloadImage(bValue);
+                            }}
+                          >
+                            <Download size={14} />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
+            </ScrollArea>
+          </aside>
+        </main>
+      </div>
+    </TooltipProvider>
+  );
+}
