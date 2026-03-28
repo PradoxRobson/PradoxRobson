@@ -44,6 +44,15 @@ from emergentintegrations.llm.chat import LlmChat, UserMessage
 # GAN Models
 from gan_models import DWISynthesisModel, get_model
 
+# ADC Calculator
+from adc_calculator import calculate_adc_multipoint, calculate_adc_volume, adc_to_display, create_adc_report
+
+# DICOM Export
+from dicom_export import export_single_dicom, export_dicom_series, export_dicom_zip
+
+# Training
+from training import TrainingJob, run_training_job, DWIPairedDataset
+
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
@@ -104,6 +113,25 @@ class ModelInfo(BaseModel):
 class AIExplanationRequest(BaseModel):
     job_id: str
     question: Optional[str] = None
+
+class TrainingRequest(BaseModel):
+    model_id: str = "cgan-v1"
+    epochs: int = 50
+    batch_size: int = 4
+    learning_rate: float = 0.0002
+
+class ADCRequest(BaseModel):
+    job_id: str
+    b_values: Optional[List[int]] = None
+
+class DicomExportRequest(BaseModel):
+    job_id: str
+    b_values: Optional[List[int]] = None
+    include_adc: bool = False
+    patient_name: str = "DWI_Synthetic"
+
+# Training jobs storage
+_training_jobs: Dict[str, TrainingJob] = {}
 
 # ===================== SIMULATED GAN MODEL =====================
 
@@ -885,6 +913,334 @@ async def get_public_datasets():
         }
     ]
     return datasets
+
+# ===================== ADC CALCULATION ENDPOINTS =====================
+
+@api_router.post("/jobs/{job_id}/calculate-adc")
+async def calculate_adc_map(job_id: str, request: ADCRequest):
+    """Calculate ADC map from generated DWI volumes"""
+    job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    if job.get('status') != 'completed':
+        raise HTTPException(status_code=400, detail="Synthesis must be completed first")
+    
+    generated_volumes = job.get('generated_volumes', {})
+    if not generated_volumes:
+        raise HTTPException(status_code=400, detail="No generated volumes found")
+    
+    # Determine b-values to use
+    available_b_values = [int(k) for k in generated_volumes.keys()]
+    b_values = request.b_values or available_b_values
+    
+    # Need at least b=0 and one other
+    if 0 not in b_values:
+        raise HTTPException(status_code=400, detail="B0 is required for ADC calculation")
+    if len(b_values) < 2:
+        raise HTTPException(status_code=400, detail="Need at least 2 b-values for ADC calculation")
+    
+    try:
+        # Decode base64 images to numpy arrays
+        n_slices = len(generated_volumes[str(b_values[0])])
+        dwi_volumes = {}
+        
+        for bv in b_values:
+            slices = []
+            for b64_img in generated_volumes[str(bv)]:
+                img_data = base64.b64decode(b64_img)
+                img = Image.open(io.BytesIO(img_data)).convert('L')
+                slices.append(np.array(img))
+            dwi_volumes[bv] = np.stack(slices, axis=0)
+        
+        # Calculate ADC volume
+        adc_volume, stats_list = calculate_adc_volume(dwi_volumes, b_values)
+        
+        # Create report
+        report = create_adc_report(adc_volume, stats_list)
+        
+        # Convert ADC to displayable images
+        adc_images = []
+        for i in range(adc_volume.shape[0]):
+            adc_display = adc_to_display(adc_volume[i])
+            adc_images.append(array_to_base64(adc_display))
+        
+        # Store in job
+        await db.synthesis_jobs.update_one(
+            {"id": job_id},
+            {"$set": {
+                "adc_images": adc_images,
+                "adc_report": report
+            }}
+        )
+        
+        return {
+            "message": "ADC map calculated successfully",
+            "n_slices": len(adc_images),
+            "report": report,
+            "preview": adc_images[len(adc_images) // 2]  # Middle slice
+        }
+        
+    except Exception as e:
+        logger.error(f"ADC calculation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"ADC calculation failed: {str(e)}")
+
+@api_router.get("/jobs/{job_id}/adc-slice/{slice_index}")
+async def get_adc_slice(job_id: str, slice_index: int):
+    """Get specific ADC slice"""
+    job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    adc_images = job.get('adc_images', [])
+    if not adc_images:
+        raise HTTPException(status_code=404, detail="ADC not calculated. Call /calculate-adc first")
+    
+    if slice_index < 0 or slice_index >= len(adc_images):
+        raise HTTPException(status_code=400, detail=f"Slice index out of range (0-{len(adc_images)-1})")
+    
+    return {
+        "slice_index": slice_index,
+        "total_slices": len(adc_images),
+        "preview": adc_images[slice_index],
+        "report": job.get('adc_report', {})
+    }
+
+# ===================== DICOM EXPORT ENDPOINTS =====================
+
+@api_router.post("/jobs/{job_id}/export-dicom")
+async def export_as_dicom(job_id: str, request: DicomExportRequest):
+    """Export generated DWI as DICOM files (ZIP archive)"""
+    job = await db.synthesis_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    if job.get('status') != 'completed':
+        raise HTTPException(status_code=400, detail="Synthesis must be completed first")
+    
+    generated_volumes = job.get('generated_volumes', {})
+    if not generated_volumes:
+        raise HTTPException(status_code=400, detail="No generated volumes found")
+    
+    try:
+        # Determine b-values to export
+        available_b_values = [int(k) for k in generated_volumes.keys()]
+        b_values = request.b_values or available_b_values
+        
+        # Convert base64 to numpy volumes
+        np_volumes = {}
+        for bv in b_values:
+            if str(bv) not in generated_volumes:
+                continue
+            slices = []
+            for b64_img in generated_volumes[str(bv)]:
+                img_data = base64.b64decode(b64_img)
+                img = Image.open(io.BytesIO(img_data)).convert('L')
+                slices.append(np.array(img))
+            np_volumes[bv] = np.stack(slices, axis=0)
+        
+        # Get ADC if requested
+        adc_volume = None
+        if request.include_adc and job.get('adc_images'):
+            adc_slices = []
+            for b64_img in job['adc_images']:
+                img_data = base64.b64decode(b64_img)
+                img = Image.open(io.BytesIO(img_data)).convert('L')
+                adc_slices.append(np.array(img))
+            adc_volume = np.stack(adc_slices, axis=0)
+        
+        # Create ZIP with DICOM files
+        zip_bytes = export_dicom_zip(
+            volumes=np_volumes,
+            patient_name=request.patient_name,
+            include_adc=request.include_adc,
+            adc_volume=adc_volume
+        )
+        
+        # Return as streaming response
+        return StreamingResponse(
+            io.BytesIO(zip_bytes),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f"attachment; filename=dwi_synthetic_{job_id[:8]}.zip"
+            }
+        )
+        
+    except Exception as e:
+        logger.error(f"DICOM export failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"DICOM export failed: {str(e)}")
+
+# ===================== TRAINING ENDPOINTS =====================
+
+@api_router.post("/training/create")
+async def create_training_job(request: TrainingRequest):
+    """Create a new training job"""
+    job_id = str(uuid.uuid4())
+    
+    job = TrainingJob(
+        job_id=job_id,
+        model_id=request.model_id,
+        epochs=request.epochs,
+        batch_size=request.batch_size
+    )
+    
+    _training_jobs[job_id] = job
+    
+    # Store in MongoDB
+    await db.training_jobs.insert_one(job.to_dict())
+    
+    return {
+        "job_id": job_id,
+        "status": "pending",
+        "message": "Training job created. Upload paired data to start."
+    }
+
+@api_router.post("/training/{job_id}/upload-data")
+async def upload_training_data(
+    job_id: str,
+    t1_file: UploadFile = File(...),
+    t2_file: UploadFile = File(...),
+    dwi_file: UploadFile = File(...),
+    background_tasks: BackgroundTasks = None
+):
+    """
+    Upload paired training data (T1, T2, and real DWI).
+    Files should be ZIP archives containing numpy volumes (.npy)
+    """
+    if job_id not in _training_jobs:
+        raise HTTPException(status_code=404, detail="Training job not found")
+    
+    job = _training_jobs[job_id]
+    
+    try:
+        # Save uploaded files
+        data_dir = UPLOADS_DIR / f"training_{job_id}"
+        data_dir.mkdir(exist_ok=True)
+        
+        # Save T1
+        t1_path = data_dir / "t1.npy"
+        content = await t1_file.read()
+        if t1_file.filename.endswith('.zip'):
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                for name in zf.namelist():
+                    if name.endswith('.npy'):
+                        with zf.open(name) as f:
+                            t1_volume = np.load(io.BytesIO(f.read()))
+                            np.save(t1_path, t1_volume)
+                            break
+        else:
+            t1_volume = np.load(io.BytesIO(content))
+            np.save(t1_path, t1_volume)
+        
+        # Save T2
+        t2_path = data_dir / "t2.npy"
+        content = await t2_file.read()
+        if t2_file.filename.endswith('.zip'):
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                for name in zf.namelist():
+                    if name.endswith('.npy'):
+                        with zf.open(name) as f:
+                            t2_volume = np.load(io.BytesIO(f.read()))
+                            np.save(t2_path, t2_volume)
+                            break
+        else:
+            t2_volume = np.load(io.BytesIO(content))
+            np.save(t2_path, t2_volume)
+        
+        # Save DWI (expects dict with b-values as keys)
+        dwi_path = data_dir / "dwi.npz"
+        content = await dwi_file.read()
+        if dwi_file.filename.endswith('.npz'):
+            dwi_data = np.load(io.BytesIO(content))
+            dwi_volumes = {int(k.split('_')[1]): dwi_data[k] for k in dwi_data.files}
+        else:
+            # Single volume, assume b=1000
+            dwi_volume = np.load(io.BytesIO(content))
+            dwi_volumes = {1000: dwi_volume}
+        np.savez(dwi_path, **{f"b_{k}": v for k, v in dwi_volumes.items()})
+        
+        b_values = sorted(dwi_volumes.keys())
+        
+        return {
+            "message": "Training data uploaded successfully",
+            "t1_shape": list(t1_volume.shape),
+            "t2_shape": list(t2_volume.shape),
+            "dwi_b_values": b_values,
+            "ready_to_train": True
+        }
+        
+    except Exception as e:
+        logger.error(f"Training data upload failed: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Upload failed: {str(e)}")
+
+@api_router.post("/training/{job_id}/start")
+async def start_training(job_id: str, background_tasks: BackgroundTasks):
+    """Start the training process"""
+    if job_id not in _training_jobs:
+        raise HTTPException(status_code=404, detail="Training job not found")
+    
+    job = _training_jobs[job_id]
+    
+    if job.status == 'training':
+        raise HTTPException(status_code=400, detail="Training already in progress")
+    
+    data_dir = UPLOADS_DIR / f"training_{job_id}"
+    
+    # Load data
+    try:
+        t1_volume = np.load(data_dir / "t1.npy")
+        t2_volume = np.load(data_dir / "t2.npy")
+        dwi_data = np.load(data_dir / "dwi.npz")
+        dwi_volumes = {int(k.split('_')[1]): dwi_data[k] for k in dwi_data.files}
+        b_values = sorted(dwi_volumes.keys())
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to load training data: {str(e)}")
+    
+    # Progress callback
+    async def progress_callback(j):
+        await db.training_jobs.update_one(
+            {"job_id": j.job_id},
+            {"$set": {
+                "progress": j.progress,
+                "current_epoch": j.current_epoch,
+                "losses": j.losses,
+                "status": j.status
+            }}
+        )
+    
+    # Start training in background
+    background_tasks.add_task(
+        run_training_job,
+        job, t1_volume, t2_volume, dwi_volumes, b_values,
+        WEIGHTS_DIR, progress_callback
+    )
+    
+    job.status = 'training'
+    await db.training_jobs.update_one(
+        {"job_id": job_id},
+        {"$set": {"status": "training"}}
+    )
+    
+    return {
+        "message": "Training started",
+        "job_id": job_id,
+        "epochs": job.epochs,
+        "model_id": job.model_id
+    }
+
+@api_router.get("/training/{job_id}")
+async def get_training_status(job_id: str):
+    """Get training job status"""
+    job_doc = await db.training_jobs.find_one({"job_id": job_id}, {"_id": 0})
+    if not job_doc:
+        raise HTTPException(status_code=404, detail="Training job not found")
+    return job_doc
+
+@api_router.get("/training")
+async def list_training_jobs():
+    """List all training jobs"""
+    jobs = await db.training_jobs.find({}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    return jobs
 
 # Include router and middleware
 app.include_router(api_router)

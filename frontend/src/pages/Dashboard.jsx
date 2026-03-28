@@ -15,7 +15,10 @@ import {
   Warning,
   X,
   Cube,
-  Stack
+  Stack,
+  GraduationCap,
+  Export,
+  ChartLine
 } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -36,6 +39,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import SliceViewer from '@/components/SliceViewer';
+import TrainingPanel from '@/components/TrainingPanel';
+import ADCPanel from '@/components/ADCPanel';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -58,6 +63,8 @@ export default function Dashboard() {
   const [generatedVolumes, setGeneratedVolumes] = useState({});
   const [activeBValue, setActiveBValue] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [activeTab, setActiveTab] = useState('synthesis'); // 'synthesis' or 'training'
+  const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState(0);
   const [aiExplanation, setAiExplanation] = useState('');
   const [isLoadingAI, setIsLoadingAI] = useState(false);
@@ -298,6 +305,42 @@ export default function Dashboard() {
     return generatedImages[activeBValue];
   };
 
+  const exportDicom = async (includeAdc = false) => {
+    if (!jobId || Object.keys(generatedVolumes).length === 0) {
+      toast.error('Nenhum resultado para exportar');
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      const response = await axios.post(
+        `${API}/jobs/${jobId}/export-dicom`,
+        {
+          job_id: jobId,
+          include_adc: includeAdc,
+          patient_name: 'DWI_Synthetic'
+        },
+        { responseType: 'blob' }
+      );
+
+      // Download the ZIP file
+      const url = window.URL.createObjectURL(new Blob([response.data]));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `dwi_dicom_${jobId.slice(0, 8)}.zip`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(url);
+      
+      toast.success('DICOM exportado com sucesso!');
+    } catch (error) {
+      toast.error('Falha ao exportar DICOM');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const handleDrop = useCallback((e, type) => {
     e.preventDefault();
     const file = e.dataTransfer.files[0];
@@ -322,6 +365,33 @@ export default function Dashboard() {
               </p>
             </div>
           </div>
+
+          {/* Mode Tabs */}
+          <div className="flex items-center">
+            <button
+              data-testid="synthesis-tab"
+              className={`px-4 py-2 text-xs font-mono uppercase tracking-wider border-b-2 transition-colors ${
+                activeTab === 'synthesis' 
+                  ? 'border-[#F5D000] text-[#F5D000]' 
+                  : 'border-transparent text-gray-500 hover:text-white'
+              }`}
+              onClick={() => setActiveTab('synthesis')}
+            >
+              Síntese
+            </button>
+            <button
+              data-testid="training-tab"
+              className={`px-4 py-2 text-xs font-mono uppercase tracking-wider border-b-2 transition-colors ${
+                activeTab === 'training' 
+                  ? 'border-[#F5D000] text-[#F5D000]' 
+                  : 'border-transparent text-gray-500 hover:text-white'
+              }`}
+              onClick={() => setActiveTab('training')}
+            >
+              <GraduationCap size={14} className="inline mr-1" />
+              Treinamento
+            </button>
+          </div>
           
           <div className="flex items-center gap-4">
             <Select value={selectedModel} onValueChange={setSelectedModel}>
@@ -338,11 +408,29 @@ export default function Dashboard() {
                     value={model.id}
                     className="text-white font-mono text-sm focus:bg-[#262626] focus:text-white rounded-none"
                   >
-                    {model.name}
+                    {model.name} {model.weights_available && '✓'}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            
+            {/* Export DICOM Button */}
+            {Object.keys(generatedVolumes).length > 0 && (
+              <Button
+                data-testid="export-dicom-btn"
+                variant="outline"
+                onClick={() => exportDicom(true)}
+                disabled={isExporting}
+                className="btn-secondary text-xs"
+              >
+                {isExporting ? (
+                  <CircleNotch size={14} className="animate-spin mr-2" />
+                ) : (
+                  <Export size={14} className="mr-2" />
+                )}
+                DICOM
+              </Button>
+            )}
             
             <Tooltip>
               <TooltipTrigger asChild>
@@ -374,7 +462,20 @@ export default function Dashboard() {
           </div>
         )}
 
-        {/* Main Grid */}
+        {/* Training Mode */}
+        {activeTab === 'training' && (
+          <main className="p-8 max-w-2xl mx-auto">
+            <TrainingPanel 
+              onTrainingComplete={() => {
+                // Refresh models to update weights_available status
+                axios.get(`${API}/models`).then(res => setModels(res.data));
+              }}
+            />
+          </main>
+        )}
+
+        {/* Synthesis Mode - Main Grid */}
+        {activeTab === 'synthesis' && (
         <main className="main-grid">
           {/* Left Panel - Upload & Controls */}
           <aside className="left-panel bg-[#0a0a0a] p-4">
@@ -773,6 +874,16 @@ export default function Dashboard() {
                   )}
                 </section>
 
+                {/* ADC Panel */}
+                {Object.keys(generatedVolumes).length > 0 && (
+                  <section>
+                    <ADCPanel 
+                      jobId={jobId}
+                      hasGeneratedVolumes={Object.keys(generatedVolumes).length > 0}
+                    />
+                  </section>
+                )}
+
                 {/* Model Info */}
                 <section>
                   <h3 className="tech-label mb-3">MODELO ATIVO</h3>
@@ -897,6 +1008,7 @@ export default function Dashboard() {
             </ScrollArea>
           </aside>
         </main>
+        )}
       </div>
     </TooltipProvider>
   );
